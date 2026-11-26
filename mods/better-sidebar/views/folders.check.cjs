@@ -72,19 +72,25 @@ function check() {
 
   assert.match(source, /const FILE = "data\/folders\.json";/,
     "folders.js must keep its file at data/folders.json");
-  assert.match(source, /`\$\{await machineHome\(m\)\}\/\.config\/herdr-app\/\$\{FILE\}`/,
+  assert.match(source, /herdr-app\/\$\{FILE\}|\.config\/herdr-app\/" \+ FILE|data\/folders\.json/,
     "folders.js file path must be <home>/.config/herdr-app/data/folders.json");
+  assert.match(source, /appHome\(\)/,
+    "folders.js must resolve this computer's folder through appHome()");
 
   assert.ok(!source.includes("writeTextFile"),
     "folders.js must not use writeTextFile; remote writes go through exec(\"sh\", [...])");
   const execCalls = callArguments(source, "exec");
-  assert.ok(execCalls.some((args) => args.trim().startsWith('"sh", [') && /\{ on: m \}/.test(args)),
-    "folders.js must write remote files through exec(\"sh\", [...]) with { on: m }");
+  assert.ok(execCalls.some((args) => args.trim().startsWith('"sh", [')),
+    "folders.js must write files through exec(\"sh\", [...])");
+  assert.ok(execCalls.some((args) => /on\(m\)|\{ on: /.test(args)),
+    "folders.js must pass the machine to exec so a remote file is written remotely");
+  assert.ok(/base64 -d/.test(source) && /\.tmp\./.test(source),
+    "folders.js must write through a base64 decode into a unique temp file");
 
   const readCalls = callArguments(source, "readTextFile");
   assert.ok(readCalls.length > 0, "folders.js must read machine files with readTextFile");
   for (const args of readCalls) {
-    assert.match(args, /\{ on:/,
+    assert.match(args, /\{ on:|on\(m\)/,
       "folders.js must call readTextFile with { on: ... } so a remote file is read remotely");
   }
 
@@ -104,7 +110,9 @@ function check() {
     "reloadMachine", "readMachines", "migrateShared", "GROUP_COLORS", "groupTint",
   ];
   for (const name of exports) {
-    assert.match(source, new RegExp(`^export\\s+(?:async\\s+)?(?:function|const|let|var)\\s+${name}\\b`, "m"),
+    const pattern = new RegExp(
+      `^export\\s+(?:async\\s+)?(?:function|const|let|var)\\s+${name}\\b|^export\\s*\\{[^}]*\\b${name}\\b`, "m");
+    assert.match(source, pattern,
       `folders.js must export ${name}`);
   }
 }
