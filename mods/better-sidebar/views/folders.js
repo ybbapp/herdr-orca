@@ -3,54 +3,128 @@
 // shows them under that machine. Filing a project writes to that machine's file, so
 // this computer and every other machine each own their list and nothing is synced.
 //
+// On disk a machine writes its own local form (a machine cannot know the name other
+// machines call it): home: null, ["<null>", dir], "space:<local id>", "|<id>". Reading
+// translates those into this window's world (home: m, [m, dir], "space:m/id", "m|id");
+// writing strips them back. Each machine's folders are kept in memory here, and the
+// merged view is computed from all of them, so the order files finish reading does not
+// matter. Herdr's shared value is only a mirror for other mod copies.
+//
 // { version: 1, groups: [{ id, name, color, home }], projects: { <unit key>: <group id> },
 //   folds: { "<machine>|<id>": bool } }
-import { exec, readTextFile, setShared, shared, checking } from "herdr";
+import { appHome, exec, readTextFile, setShared, shared, checking } from "herdr";
 
 const KEY = "better-sidebar.groups";
+const MIGRATED = "better-sidebar.folders.migrated";
 const FILE = "data/folders.json";
-// Machines whose file has been read (null is this computer).
-const loaded = new Set();
-// Home folders, by machine (null is this computer).
-const homes = new Map();
 
-// This window's merged copy; Herdr's shared state keeps the last read also while a mod copy reloads.
-export function readGroups() {
-  const v = shared(KEY);
-  return {
-    groups: v?.groups ?? [],
-    projects: v?.projects ?? {},
-    folds: v?.folds ?? {},
-  };
+// Each machine's own folders, projects and folds in this window's words, by machine
+// (null is this computer). Only machines whose file has been read (or migrated) are here.
+const data = new Map();
+// Machines whose file has been read successfully once.
+const loaded = new Set();
+// Reads in flight, so a second caller in the same moment shares one read.
+const reading = new Map();
+// One write chain per machine: a later write always lands after an earlier one.
+const writes = new Map();
+// Bumped by a change, so a read that started before it cannot land stale data.
+const versions = new Map();
+// Edits made before a machine's file was read: applied to the file's list once it arrives,
+// so the first edit never replaces folders this window has not seen.
+const pending = new Map();
+// HOME of each machine, once asked.
+const homes = new Map();
+// Reads wait for a migration that is deciding what these files should hold.
+let gate = Promise.resolve();
+
+const machine = (m) => m ?? null;
+const on = (m) => (m ? { on: m } : {});
+const empty = () => ({ groups: [], projects: {}, folds: {} });
+const isObject = (v) => Boolean(v) && typeof v === "object" && !Array.isArray(v);
+const clone = (v) => JSON.parse(JSON.stringify(v));
+
+// Machines in the order the merged view lists them: this computer first, then by name.
+function machines() {
+  return [...data.keys()].sort((a, b) =>
+    a === b ? 0 : a === null ? -1 : b === null ? 1 : String(a).localeCompare(String(b)));
 }
 
+// This window's merged copy, computed from each machine's own in-memory view.
+export function readGroups() {
+  const merged = empty();
+  for (const m of machines()) {
+    const v = data.get(m);
+    merged.groups.push(...v.groups);
+    Object.assign(merged.projects, v.projects);
+    Object.assign(merged.folds, v.folds);
+  }
+  return merged;
+}
+
+// Other mod copies (my-menu) read the same folder list through shared state.
 function publish(s) {
   setShared(KEY, { version: 1, groups: s.groups, projects: s.projects, folds: s.folds });
 }
 
 export async function machineHome(m) {
+  m = machine(m);
   if (homes.has(m)) return homes.get(m);
-  const r = await exec("printenv", ["HOME"], m ? { on: m } : {});
-  const home = r.code === 0 ? r.stdout.trim() : "";
+  let home = "";
+  try {
+    const r = await exec("printenv", ["HOME"], on(m));
+    if (r.code === 0) home = r.stdout.trim();
+  } catch {
+    // Unreachable: ask again next time; this failure is not cached.
+  }
   if (!home) throw new Error(`no home folder on ${m ?? "this computer"}`);
   homes.set(m, home);
   return home;
 }
 
+// This computer's file goes through appHome so a watched folder and a written file agree;
+// a remote one lives in that machine's default Herdr home.
 async function path(m) {
+  if (m === null) return `${appHome().replace(/\/$/, "")}/${FILE}`;
   return `${await machineHome(m)}/.config/herdr-app/${FILE}`;
 }
 
-// Reads one machine's file and merges it in (its own folders and only its own projects).
+// Reads one machine's file once and replaces only what that machine owns.
 export async function readMachine(m, cx) {
-  if (loaded.has(m)) return;
-  loaded.add(m);
+  m = machine(m);
+  if (loaded.has(m)) {
+    cx?.notify?.();
+    return;
+  }
+  if (reading.has(m)) return reading.get(m);
+
+  const read = (async () => {
+    await gate;
+    const version = versions.get(m) ?? 0;
+    let text;
+    try {
+      text = await readTextFile(await path(m), on(m));
+    } catch {
+      // Unreachable or no HOME: keep what this machine last showed.
+      return;
+    }
+    // A change landed while the file was being read: its copy in memory is newer.
+    if ((versions.get(m) ?? 0) !== version) return;
+    if (text === null) data.set(m, empty());
+    else {
+      const parsed = parseText(text, m);
+      // Empty or invalid JSON keeps the last good list rather than blanking the window.
+      if (!parsed) return;
+      data.set(m, parsed);
+    }
+    loaded.add(m);
+    publish(readGroups());
+    drainPending(m);
+  })();
+  reading.set(m, read);
   try {
-    const text = await readTextFile(await path(m), m ? { on: m } : {});
-    if (!text) parse("{}", m);
-    else parse(text, m);
-  } catch {
-    // A missing file is a machine with no folders; a failure keeps what already shows.
+    await read;
+  } finally {
+    reading.delete(m);
   }
   cx?.notify?.();
 }
@@ -58,6 +132,7 @@ export async function readMachine(m, cx) {
 // Reads one machine's file again, for a list edited on that machine while this runs.
 export function reloadMachine(m, cx) {
   if (checking()) return;
+  m = machine(m);
   loaded.delete(m);
   cx.spawn(async (cx) => {
     await readMachine(m, cx);
@@ -65,78 +140,142 @@ export function reloadMachine(m, cx) {
   });
 }
 
-// Merges one machine's file into the window's copy: its folders replace the ones it owned,
-// and only its own units' projects (plus a folder's folds, on the machine it lives on).
-function parse(text, m) {
-  let parsed = {};
-  try {
-    parsed = JSON.parse(text) || {};
-  } catch {
-    return;
-  }
-  const merged = readGroups();
-  const owned = new Set((parsed.groups ?? []).map((g) => g.id));
-  for (const g of merged.groups) if ((g.home ?? null) === m) owned.add(g.id);
-  for (const k of Object.keys(merged.projects)) if (owned.has(merged.projects[k])) delete merged.projects[k];
-  for (const k of Object.keys(merged.folds)) if (owned.has(k.split("|").pop())) delete merged.folds[k];
-  merged.groups = [...merged.groups.filter((g) => (g.home ?? null) !== m), ...(parsed.groups ?? [])];
-  Object.assign(merged.projects, parsed.projects ?? {});
-  Object.assign(merged.folds, parsed.folds ?? {});
-  publish(merged);
-}
-
 // Reads the folder files of every machine this window shows (once each).
 export function readMachines(ms, cx) {
   if (checking()) return;
-  for (const m of ms) {
-    if (!loaded.has(m)) {
-      cx.spawn(async (cx) => {
-        await readMachine(m, cx);
-        cx.notify();
-      });
-    }
-  }
-}
-
-// One-time move of the old shared list into files: each folder, and the projects on its
-// machine, go to that machine; this computer's own list is written too when it has any.
-export async function migrateShared(stateNow, cx) {
-  if (checking()) return;
-  const v = shared("better-sidebar.groups");
-  if (!v || !Array.isArray(v.groups)) return;
-  const homes = [...new Set([null, ...v.groups.map((g) => g.home ?? null)])];
-  for (const m of homes) {
-    const file = forMachine(m, {
-      groups: v.groups ?? [],
-      projects: v.projects ?? {},
-      folds: v.folds ?? {},
+  for (const m of new Set(ms.map(machine))) {
+    if (loaded.has(m) || reading.has(m)) continue;
+    cx.spawn(async (cx) => {
+      await readMachine(m, cx);
+      cx.notify();
     });
-    if (!file.groups.length && !Object.keys(file.projects).length) continue;
-    try {
-      // Never overwrite a file that is already there: that machine may have its own list.
-      const text = await readTextFile(await path(m), m ? { on: m } : {});
-      if (!text) await writeMachine(m, { groups: v.groups ?? [], projects: v.projects ?? {}, folds: v.folds ?? {} });
-      loaded.add(m);
-    } catch {
-      // Offline: its part stays in the merged copy until it answers.
-    }
   }
-  publish({ groups: v.groups ?? [], projects: v.projects ?? {}, folds: v.folds ?? {} });
-  cx?.notify?.();
 }
 
-// Folders, projects and folds a machine keeps in its own file.
-function forMachine(m, next) {
-  const home = (g) => (g.home ?? null) === m;
-  const ids = new Set(next.groups.filter(home).map((g) => g.id));
-  const projects = {};
-  for (const [k, id] of Object.entries(next.projects)) if (ids.has(id)) projects[k] = id;
-  const folds = {};
-  for (const [k, v] of Object.entries(next.folds)) {
-    const id = k.split("|").pop();
-    if (ids.has(id)) folds[k] = v;
+// Translates one machine's local-form file into this window's words. Returns null when
+// the text is not a usable folder file, so the caller keeps the last good list.
+function parseText(text, m) {
+  let v;
+  try {
+    v = JSON.parse(text);
+  } catch {
+    return null;
   }
-  return { version: 1, groups: next.groups.filter(home), projects, folds };
+  if (!isObject(v)) return null;
+
+  const groups = [];
+  for (const g of Array.isArray(v.groups) ? v.groups : []) {
+    if (!isObject(g) || typeof g.id !== "string") continue;
+    // Local-form files have home: null, which means m. This computer's file may still be
+    // the old shared shape and name a machine, so keep that name rather than claim it.
+    const home = g.home ?? null;
+    groups.push({ ...g, home: m === null ? home : m });
+  }
+
+  const projects = {};
+  for (const [k, id] of Object.entries(isObject(v.projects) ? v.projects : {})) {
+    const key = qualifyKey(k, m);
+    if (key && typeof id === "string") projects[key] = id;
+  }
+
+  const folds = {};
+  for (const [k, folded] of Object.entries(isObject(v.folds) ? v.folds : {})) {
+    // "|gid" is the local form every file writes; "m|gid" is an older file naming itself.
+    const owner = foldOwner(k);
+    if (owner !== null && owner !== m) continue;
+    const id = k.slice(k.lastIndexOf("|") + 1);
+    if (id) folds[foldKey(id, m)] = Boolean(folded);
+  }
+
+  return { groups, projects, folds };
+}
+
+// A repo key's first entry, or a `space:<machine>/<id>`, names the machine a unit is on.
+function machineOfSpaceId(id) {
+  const cut = Math.min(...["/", ":"].map((c) => (id.includes(c) ? id.indexOf(c) : Infinity)));
+  return cut === Infinity ? null : id.slice(0, cut);
+}
+
+function unitMachineOf(key) {
+  if (typeof key !== "string") return null;
+  if (key.startsWith("space:")) return machineOfSpaceId(key.slice(6));
+  try {
+    const tuple = JSON.parse(key);
+    return Array.isArray(tuple) ? (tuple[0] ?? null) : null;
+  } catch {
+    return null;
+  }
+}
+
+// A key from machine m's file, in this window's words; null when it belongs to another machine.
+function qualifyKey(key, m) {
+  if (key.startsWith("space:")) {
+    const rest = key.slice(6);
+    const owner = machineOfSpaceId(rest);
+    if (m === null) return owner === null ? key : null;
+    if (owner === null) return `space:${m}/${rest}`;
+    return owner === m ? key : null;
+  }
+  let tuple;
+  try {
+    tuple = JSON.parse(key);
+  } catch {
+    return null;
+  }
+  if (!Array.isArray(tuple) || typeof tuple[1] !== "string") return null;
+  const owner = tuple[0] ?? null;
+  if (m === null) return owner === null ? JSON.stringify([null, tuple[1]]) : null;
+  if (owner === null) return JSON.stringify([m, tuple[1]]);
+  return owner === m ? JSON.stringify([m, tuple[1]]) : null;
+}
+
+// A window key back in machine m's local form.
+function localKey(key, m) {
+  if (key.startsWith("space:")) {
+    const rest = key.slice(6);
+    const prefix = m === null ? null : `${m}/`;
+    return prefix && rest.startsWith(prefix) ? `space:${rest.slice(prefix.length)}` : key;
+  }
+  const tuple = JSON.parse(key);
+  return JSON.stringify([null, tuple[1]]);
+}
+
+// The machine whose fold state a key holds ("" |gid is this computer).
+function foldOwner(key) {
+  const cut = key.lastIndexOf("|");
+  return cut < 0 ? undefined : (key.slice(0, cut) || null);
+}
+
+// What machine m keeps, in this window's words, split out of the merged view. The home
+// stays m here; only the file on disk uses the local form (see `diskForm`).
+function partOf(m, next) {
+  const groups = next.groups
+    .filter((g) => (g.home ?? null) === m)
+    .map((g) => ({ id: g.id, name: g.name ?? "", color: g.color ?? null, home: m }));
+
+  const projects = {};
+  for (const [k, id] of Object.entries(next.projects)) {
+    if (unitMachineOf(k) === m) projects[k] = id;
+  }
+
+  // Folding is per machine: keep the folds this machine made, even for a folder it only shows.
+  const folds = {};
+  for (const [k, folded] of Object.entries(next.folds)) {
+    if (foldOwner(k) !== m) continue;
+    folds[k] = Boolean(folded);
+  }
+
+  return { groups, projects, folds };
+}
+
+// The same part in machine m's local form, exactly as it goes on disk.
+function diskForm(m, part) {
+  return {
+    version: 1,
+    groups: part.groups.map((g) => ({ id: g.id, name: g.name ?? "", color: g.color ?? null, home: null })),
+    projects: Object.fromEntries(Object.entries(part.projects).map(([k, id]) => [localKey(k, m), id])),
+    folds: Object.fromEntries(Object.entries(part.folds).map(([k]) => [`|${k.slice(k.lastIndexOf("|") + 1)}`, part.folds[k]])),
+  };
 }
 
 const BASE64 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -162,56 +301,76 @@ function base64(text) {
   return out;
 }
 
-// Writes machine m's file: folders kept on it and their projects (and folds).
+const quote = (s) => `'${String(s).replace(/'/g, "'\\''")}'`;
+
+// Writes machine m's file from a snapshot. Never publishes: the caller already has the
+// change in memory and has published it. Returns whether the file was written.
 async function writeMachine(m, next) {
-  const file = await path(m);
-  const body = JSON.stringify(forMachine(m, next), null, 2) + "\n";
-  const script = `mkdir -p '${file.replace(/\/[^/]*$/, "")}' && printf %s '${base64(body)}' | base64 -d > '${file}.tmp' && mv '${file}.tmp' '${file}'`;
   try {
-    await exec("sh", ["-c", script], m ? { on: m } : {});
+    const file = await path(m);
+    const dir = file.includes("/") ? file.slice(0, file.lastIndexOf("/")) : ".";
+    const body = JSON.stringify(diskForm(m, next), null, 2) + "\n";
+    // The temp name carries this process's id, so a half-written file is never reused.
+    const script = `f=${quote(file)}; t="$f.tmp."$$; mkdir -p ${quote(dir)} ` +
+      `&& printf %s ${quote(base64(body))} | base64 -d > "$t" && mv "$t" "$f"`;
+    const r = await exec("sh", ["-c", script], on(m));
+    return r.code === 0;
   } catch {
-    // The window keeps the change; the file is written on the next edit that reaches it.
+    // Offline or no HOME: the window keeps the change; a later edit writes it again.
+    return false;
   }
-  publish(next);
 }
 
-// Applies a change and writes it to both machines it touches: the one a unit is on,
-// and the one a folder was made on. Most changes touch one machine only.
+// Queues one write on machine m's chain. `gated` waits for a running migration first;
+// the migration's own writes skip that gate so they cannot wait on themselves.
+function queueWrite(m, next, gated = true) {
+  const snapshot = clone(next);
+  const prev = writes.get(m) ?? Promise.resolve();
+  const run = prev.catch(() => {}).then(() => (gated ? gate : null)).then(() => writeMachine(m, snapshot));
+  writes.set(m, run.catch(() => {}));
+  return run;
+}
+
+// Applies a change to the in-memory machine views first, publishes it once, then writes
+// the touched machines in order.
 export function changeGroups(fn, ms) {
-  const next = JSON.parse(JSON.stringify(readGroups()));
+  const next = clone(readGroups());
   const before = JSON.stringify(next);
   fn(next);
   if (JSON.stringify(next) === before) return;
-  for (const m of new Set(ms.map((m) => m ?? null))) {
-    writeMachine(m, next);
-    loaded.add(m);
+
+  const touched = new Set(ms.map(machine));
+  for (const m of touched) {
+    data.set(m, partOf(m, next));
+    if (loaded.has(m)) versions.set(m, (versions.get(m) ?? 0) + 1);
+    else pending.set(m, [...(pending.get(m) ?? []), fn]);
   }
+  publish(readGroups());
+  for (const m of touched) {
+    if (loaded.has(m)) queueWrite(m, data.get(m));
+  }
+}
+
+// Applies edits made while machine m's file was still unknown, now that it is read.
+function drainPending(m) {
+  const fns = pending.get(m);
+  if (!fns?.length) return;
+  pending.delete(m);
+  const merged = clone(readGroups());
+  for (const fn of fns) fn(merged);
+  data.set(m, partOf(m, merged));
+  versions.set(m, (versions.get(m) ?? 0) + 1);
+  publish(readGroups());
+  queueWrite(m, data.get(m));
 }
 
 // Folders belonging to one machine.
-export const groupsOn = (s, m) => s.groups.filter((g) => (g.home ?? null) === m);
+export const groupsOn = (s, m) => s.groups.filter((g) => (g.home ?? null) === machine(m));
 
-// A space id shown by the app for a remote space: `elo/sp...` or `elo:sp...`.
-function machineOfSpaceId(id) {
-  const cut = Math.min(...["/", ":"].map((c) => (id.includes(c) ? id.indexOf(c) : Infinity)));
-  return cut === Infinity ? null : id.slice(0, cut);
-}
-
-// The machine a unit key lives on: a repo key's first entry, or a `space:<machine>/<id>`.
-export function unitMachineOf(key) {
-  if (key.startsWith("space:")) {
-    const rest = key.slice(6);
-    return machineOfSpaceId(rest);
-  }
-  try {
-    return JSON.parse(key)?.[0] ?? null;
-  } catch {
-    return null;
-  }
-}
+export { unitMachineOf };
 
 // A folder belongs to the machine it was made on, so filing writes that machine's file.
-// `m` is that machine (null is this computer).
+// `m` is the machine the unit is on (null is this computer).
 export const fileUnder = (key, group, m) =>
   changeGroups((s) => {
     if (group) s.projects[key] = group;
@@ -237,8 +396,10 @@ export function foldOthers(id, m, shown) {
 
 // A new folder on machine `home`, holding `key` (on `unitMachine`) when given; returns its id.
 export function newGroupWith(key, home, name = "New folder", unitMachine = home) {
-  const id = `g${Date.now().toString(36)}`;
+  const id = `g${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`;
   changeGroups((s) => {
+    // Applied again after a late read, so only add a folder that is not there yet.
+    if (s.groups.some((g) => g.id === id)) return;
     const used = new Set(s.groups.map((g) => g.color));
     const color = GROUP_COLORS.find((c) => !used.has(c)) ?? null;
     s.groups.push({ id, name, color, home: home ?? null });
@@ -252,13 +413,16 @@ export function deleteGroup(id) {
   const s = readGroups();
   const group = s.groups.find((g) => g.id === id);
   if (!group) return;
+  const owner = group.home ?? null;
   const keys = Object.keys(s.projects).filter((k) => s.projects[k] === id);
+  const foldMachines = Object.keys(s.folds)
+    .filter((k) => k.endsWith(`|${id}`))
+    .map(foldOwner);
   changeGroups((st) => {
-    st.groups = st.groups.filter((g) => g.id !== id);
+    st.groups = st.groups.filter((g) => !(g.id === id && (g.home ?? null) === owner));
     for (const k of keys) delete st.projects[k];
     for (const f of Object.keys(st.folds)) if (f.endsWith(`|${id}`)) delete st.folds[f];
-  }, [group.home ?? null]);
-  if (keys.length) group.deleted = keys.length;
+  }, [owner, ...keys.map(unitMachineOf), ...foldMachines]);
 }
 
 // The folder colors: theme color names, so they follow light and dark themes.
@@ -268,4 +432,97 @@ export const GROUP_COLORS = ["ansi4", "ansi6", "ansi2", "ansi3", "ansi1", "ansi5
 export function groupTint(t, color) {
   const hex = color && t[color];
   return typeof hex === "string" && /^#[0-9a-f]{6}$/i.test(hex) ? `${hex}24` : null;
+}
+
+// One-time move of the old shared list into per-machine files. Reads wait on `gate`, so
+// readMachines (called right after this) cannot read a file the migration is about to fill.
+// A machine that already has a file is read, never overwritten; an offline machine keeps
+// its old list in memory and the migration is retried next launch.
+export function migrateShared(stateNow, cx) {
+  if (checking() || shared(MIGRATED)) return;
+  let release;
+  gate = new Promise((resolve) => (release = resolve));
+  cx.spawn(async (cx) => {
+    try {
+      await migrateOld(stateNow);
+    } catch {
+      // Leave the marker unset so the next launch tries again.
+    } finally {
+      release();
+    }
+    cx.notify();
+  });
+}
+
+async function migrateOld(stateNow) {
+  const fromShared = shared(KEY);
+  const old = isObject(fromShared) && Array.isArray(fromShared.groups) ? fromShared : stateNow;
+  if (!isObject(old) || !Array.isArray(old.groups)) {
+    publish(readGroups());
+    setShared(MIGRATED, 1);
+    return;
+  }
+
+  const groups = old.groups
+    .filter((g) => isObject(g) && typeof g.id === "string")
+    .map((g) => ({ ...g, home: g.home ?? null }));
+  const projects = isObject(old.projects) ? old.projects : {};
+  const folds = isObject(old.folds) ? old.folds : {};
+
+  const targets = new Set([null]);
+  for (const g of groups) targets.add(g.home ?? null);
+  for (const k of Object.keys(projects)) targets.add(unitMachineOf(k) ?? null);
+  for (const k of Object.keys(folds)) targets.add(foldOwner(k) ?? null);
+
+  let complete = true;
+  for (const m of targets) {
+    const part = legacyPart(m, groups, projects, folds);
+    if (!part.groups.length && !Object.keys(part.projects).length && !Object.keys(part.folds).length) continue;
+
+    let text;
+    try {
+      text = await readTextFile(await path(m), on(m));
+    } catch {
+      // Offline: show its old list meanwhile, but never write a file we could not inspect.
+      data.set(m, part);
+      complete = false;
+      continue;
+    }
+
+    if (text !== null) {
+      // The file wins: it may already be this machine's own list, or one we must not replace.
+      const parsed = parseText(text, m);
+      if (parsed) {
+        data.set(m, parsed);
+        loaded.add(m);
+      } else {
+        data.set(m, part);
+        complete = false;
+      }
+      continue;
+    }
+
+    data.set(m, part);
+    if (await queueWrite(m, part, false)) loaded.add(m);
+    else complete = false;
+  }
+
+  // An edit made while the migration ran waits in `pending`; apply it to the list now on disk.
+  for (const m of targets) drainPending(m);
+  publish(readGroups());
+  if (complete) setShared(MIGRATED, 1);
+}
+
+// What one machine takes from the old shared list: its own folders, units on it, and its folds.
+function legacyPart(m, groups, projects, folds) {
+  const own = groups.filter((g) => (g.home ?? null) === m);
+  const ids = {};
+  for (const [k, id] of Object.entries(projects)) {
+    if (typeof id === "string" && unitMachineOf(k) === m) ids[k] = id;
+  }
+  const ownFolds = {};
+  for (const [k, folded] of Object.entries(folds)) {
+    if (foldOwner(k) === m) ownFolds[k] = Boolean(folded);
+  }
+  return { groups: own, projects: ids, folds: ownFolds };
 }
