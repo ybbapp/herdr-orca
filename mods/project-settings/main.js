@@ -117,13 +117,11 @@ export default class ProjectSettings extends View {
     setShared(KEY, all);
     const g = shared(GROUPS);
     if (g?.projects?.[groupKey]) {
-    // The merged list carries every machine's folders; this project's group lives on its
-    // own machine, whose file has to lose it (better-sidebar writes that file on a change).
-    const projects = { ...g.projects };
-    delete projects[groupKey];
-    setShared(GROUPS, { ...g, projects });
-    // Its machine's file loses it too: the spaces list, which owns that file, does the write.
-    setShared("better-sidebar.forget-project", { key: groupKey, nonce: Date.now() });
+      // Leave the merged list alone: the spaces list owns each machine's file, and deleting
+      // the entry here first would make its write a no-op. Just ask it to drop the entry from
+      // the folder's own machine's file (falling back to the project's machine).
+      const folder = g.groups?.find((x) => x.id === g.projects[groupKey]);
+      setShared("better-sidebar.forget-project", { key: groupKey, ...(folder ? { home: folder.home ?? null } : {}), nonce: Date.now() });
     }
     notify({ title: `Removed ${this.f.name.value().trim() || this.project.name}`, body: "Its files and worktrees are still on disk.", timeout: 4000 });
     this.close();

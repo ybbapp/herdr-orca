@@ -3,7 +3,7 @@
 // the popups here (props.view "groups") name, color, fill and delete them.
 import { div } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input } from "gpui-base";
-import { props, theme, closeOverlay, openOverlay, spaces, notify } from "herdr";
+import { props, theme, closeOverlay, openOverlay } from "herdr";
 import { TEXT, SIZE, RADIUS, Icon } from "./ui.js";
 import {
   changeGroups,
@@ -26,31 +26,22 @@ import {
 export { deleteGroup, fileUnder, foldOthers, groupsOn, isFolded, newGroupWith, readGroups, setFold, toggleFold, unitMachineOf };
 export { GROUP_COLORS, groupTint };
 
-// The machine a unit lives on: null for this computer.
-export function machineOfKey(key) {
-  if (key.startsWith("space:")) return spaces().find((s) => s.id === key.slice(6))?.machine ?? null;
-  try {
-    return JSON.parse(key)[0] ?? null;
-  } catch {
-    return null;
-  }
-}
-
 const popup = (mode, extra, height = 220) =>
   openOverlay({ mod: "better-sidebar", kind: "popup", width: 260, height, props: { view: "groups", mode, ...extra } });
 
 // Names a new folder (made on machine `home`), or renames `group`.
 export const openNameDialog = (group = null, home = null) =>
   openOverlay({ mod: "better-sidebar", kind: "dialog", width: 380, height: 150, props: { view: "groups", mode: "name", group, home } });
-// `projects`: [{ key, name }] known to the spaces list now.
+// `projects`: [{ key, name }] on the folder's machine, as the spaces list knows them now.
 export const openProjectPicker = (group, projects) =>
   popup("projects", { group, projects }, Math.min(420, 70 + projects.length * SIZE.menu));
 // `machine` and `shown`: the machine section it was opened in and the folders shown there.
 export const openGroupMenu = (group, projects, machine = null, shown = []) =>
   popup("menu", { group, projects, machine, shown }, 255);
-// "Move to folder" for one unit; my-menu opens it from a space's menu too.
+// "Move to folder" for one unit; my-menu opens it from a space's menu too. Only folders on
+// the unit's own machine are choices, so the height counts those and not every folder.
 export const openMoveMenu = (key, name, machine = null) =>
-  popup("move", { key, name, machine }, Math.min(460, 112 + (readGroups().groups.length + 1) * SIZE.menu));
+  popup("move", { key, name, machine }, Math.min(460, 112 + (groupsOn(readGroups(), machine ?? null).length + 1) * SIZE.menu));
 
 export class Groups {
   init(_props, cx) {
@@ -127,6 +118,8 @@ export class Groups {
     const t = theme();
     const { group, projects } = props();
     const s = readGroups();
+    // Membership is stored in the folder's own machine's file, so writes go there too.
+    const home = s.groups.find((g) => g.id === group)?.home ?? null;
     const name = (id) => s.groups.find((g) => g.id === id)?.name;
     return v_flex().w_full().p(5).gap(1).bg(t.popover).text_color(t.foreground)
       .child(div().px(8).pt(6).pb(4).text_size(TEXT.caption).font_medium().text_color(t.dim)
@@ -139,7 +132,7 @@ export class Groups {
         return h_flex().id(`group-project-${i}`).h(SIZE.menu).flex_none().px(8).gap(9).items_center()
           .rounded(RADIUS.row).cursor_pointer().text_size(TEXT.menu).hover((st) => st.bg(t.hover))
           .on_click((_e, cx) => {
-            fileUnder(pr.key, mine ? null : group, machineOfKey(pr.key));
+            fileUnder(pr.key, mine ? null : group, home);
             cx.notify();
           })
           .child(div().w(14).flex_none().child(mine ? Icon("check", 14) : div()))
@@ -148,17 +141,16 @@ export class Groups {
       }));
   }
 
-  // Every folder, the unit's own checked; "new here" marks one with nothing on its machine yet.
+  // Every folder on the unit's machine, the unit's own checked.
   moveView() {
     const t = theme();
     const { key, name, machine } = props();
     const s = readGroups();
     const owner = s.projects[key];
-    const here = (id) => Object.keys(s.projects).some((k) => s.projects[k] === id && k !== key && machineOfKey(k) === (machine ?? null));
     return v_flex().w_full().p(5).gap(1).bg(t.popover).text_color(t.foreground)
       .child(div().px(8).pt(6).pb(3).text_size(TEXT.caption).font_medium().text_color(t.dim).truncate().child(`Move ${name ?? "space"} to`))
       .children(groupsOn(s, machine ?? null).map((g) => this.item(`move-${g.id}`, null, g.name, () => fileUnder(key, g.id, machine ?? null), {
-        dot: (g.color && t[g.color]) || t.dim, check: owner === g.id, note: owner !== g.id && !here(g.id) ? "new here" : null })))
+        dot: (g.color && t[g.color]) || t.dim, check: owner === g.id })))
       .child(this.item("move-new", "folder-plus", "New folder with it", () => openNameDialog(newGroupWith(key, machine ?? null, "New folder", machine ?? null), machine ?? null)))
       .when(Boolean(owner), (el) => el
         .child(div().h(1).mx(4).my(2).bg(t.border))
@@ -182,7 +174,6 @@ export class Groups {
         .justify_center().text_size(10).text_color(t.dim).child("∅"))
       .tooltip(color ? "Background" : "No background")
       .on_click((_e, cx) => { setColor(color); cx.notify(); });
-    const on = new Set(Object.keys(s.projects).filter((k) => s.projects[k] === group).map(machineOfKey)).size;
     return v_flex().w_full().p(5).gap(1).bg(t.popover)
       .child(h_flex().h(SIZE.menu + 6).flex_none().px(8).gap(7).items_center()
         .children([null, ...GROUP_COLORS].map(swatch)))
@@ -191,8 +182,6 @@ export class Groups {
       .child(this.item("group-add", "plus", "Add projects…", () => openProjectPicker(group, projects)))
       .child(this.item("group-fold-others", "chevron-right", "Fold the others", () => foldOthers(group, machine ?? null, shown ?? [])))
       .child(div().h(1).mx(4).my(2).bg(t.border))
-      .child(this.item("group-delete", "folder", "Delete folder", () => deleteGroup(group), { danger: true }))
-      .when(on > 1, (el) => el.child(div().px(8).pt(4).pb(3).text_size(TEXT.caption).text_color(t.dim)
-        .child(`Shared by the ${on} machines it's on. Folding is per machine.`)));
+      .child(this.item("group-delete", "folder", "Delete folder", () => deleteGroup(group), { danger: true }));
   }
 }
