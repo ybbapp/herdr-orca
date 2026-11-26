@@ -10,8 +10,9 @@
 // merged view is computed from all of them, so the order files finish reading does not
 // matter. Herdr's shared value is only a mirror for other mod copies.
 //
-// { version: 1, groups: [{ id, name, color, home }], projects: { <unit key>: <group id> },
-//   folds: { "<machine>|<id>": bool } }
+// { version: 1, groups: [{ id, name, color, home, parent }],
+//   projects: { <unit key>: <group id> }, folds: { "<machine>|<id>": bool } }
+// A group's parent is another group's id on the same machine, or null for top level.
 import { appHome, exec, readTextFile, setShared, shared, checking } from "herdr";
 
 const KEY = "better-sidebar.groups";
@@ -182,14 +183,24 @@ function parseText(text, m) {
   }
   if (!isObject(v)) return null;
 
-  const groups = [];
-  for (const g of Array.isArray(v.groups) ? v.groups : []) {
-    if (!isObject(g) || typeof g.id !== "string") continue;
+  const raw = (Array.isArray(v.groups) ? v.groups : [])
+    .filter((g) => isObject(g) && typeof g.id === "string");
+  // Parent ids only mean something within one machine. A parent naming a folder that is not
+  // in this file reads as null, so the group shows at top level instead of vanishing.
+  const idsByHome = new Map();
+  const homeOf = (g) => (m === null ? (g.home ?? null) : m);
+  for (const g of raw) {
+    const home = homeOf(g);
+    if (!idsByHome.has(home)) idsByHome.set(home, new Set());
+    idsByHome.get(home).add(g.id);
+  }
+  const groups = raw.map((g) => {
     // Local-form files have home: null, which means m. This computer's file may still be
     // the old shared shape and name a machine, so keep that name rather than claim it.
-    const home = g.home ?? null;
-    groups.push({ ...g, home: m === null ? home : m });
-  }
+    const home = homeOf(g);
+    const parent = typeof g.parent === "string" && idsByHome.get(home).has(g.parent) ? g.parent : null;
+    return { ...g, home, parent };
+  });
 
   const projects = {};
   for (const [k, id] of Object.entries(isObject(v.projects) ? v.projects : {})) {
@@ -270,7 +281,9 @@ function foldOwner(key) {
 function partOf(m, next) {
   const groups = next.groups
     .filter((g) => (g.home ?? null) === m)
-    .map((g) => ({ id: g.id, name: g.name ?? "", color: g.color ?? null, home: m }));
+    .map((g) => ({
+      id: g.id, name: g.name ?? "", color: g.color ?? null, home: m, parent: g.parent ?? null,
+    }));
 
   const projects = {};
   for (const [k, id] of Object.entries(next.projects)) {
@@ -291,7 +304,9 @@ function partOf(m, next) {
 function diskForm(m, part) {
   return {
     version: 1,
-    groups: part.groups.map((g) => ({ id: g.id, name: g.name ?? "", color: g.color ?? null, home: null })),
+    groups: part.groups.map((g) => ({
+      id: g.id, name: g.name ?? "", color: g.color ?? null, home: null, parent: g.parent ?? null,
+    })),
     projects: Object.fromEntries(Object.entries(part.projects).map(([k, id]) => [localKey(k, m), id])),
     folds: Object.fromEntries(Object.entries(part.folds).map(([k]) => [`|${k.slice(k.lastIndexOf("|") + 1)}`, part.folds[k]])),
   };
@@ -414,6 +429,38 @@ function drainPending(m) {
 // Folders belonging to one machine.
 export const groupsOn = (s, m) => s.groups.filter((g) => (g.home ?? null) === machine(m));
 
+// Where a group actually hangs: its parent and depth among `byId` on its own machine. A parent
+// that is missing there, or a walk that revisits a group, puts it back at top level.
+function place(g, byId) {
+  const seen = new Set([g.id]);
+  let parent = g.parent ?? null;
+  let depth = 0;
+  while (parent) {
+    const p = byId.get(parent);
+    if (!p || seen.has(parent)) return { parent: null, depth: 0 };
+    seen.add(parent);
+    depth += 1;
+    parent = p.parent ?? null;
+  }
+  return { parent: g.parent ?? null, depth };
+}
+
+const byIdOn = (s, m) => new Map(groupsOn(s, m).map((g) => [g.id, g]));
+
+// Direct child folders of parentId on machine m, in groups-array order. Folders the renderer
+// draws at top level (no parent, a missing parent, or one caught in a cycle) are not children.
+export function childrenOf(s, m, parentId) {
+  const parent = parentId ?? null;
+  const byId = byIdOn(s, m);
+  return groupsOn(s, m).filter((g) => place(g, byId).parent === parent);
+}
+
+// 0 at top level, 1 and 2 for nested folders; deeper nesting clamps to 2. A cycle reads as 0.
+export function folderDepth(s, id) {
+  const g = s.groups.find((x) => x.id === id);
+  return g ? Math.min(place(g, byIdOn(s, g.home ?? null)).depth, 2) : 0;
+}
+
 export { unitMachineOf };
 
 // A folder belongs to the machine it was made on, so filing writes that machine's file.
@@ -442,14 +489,16 @@ export function foldOthers(id, m, shown) {
 }
 
 // A new folder on machine `home`, holding `key` (on `unitMachine`) when given; returns its id.
-export function newGroupWith(key, home, name = "New folder", unitMachine = home) {
+// `parentId` nests it under another folder on that same machine.
+export function newGroupWith(key, home, name = "New folder", unitMachine = home, parentId = null) {
   const id = `g${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`;
   changeGroups((s) => {
     // Applied again after a late read, so only add a folder that is not there yet.
     if (s.groups.some((g) => g.id === id)) return;
     const used = new Set(s.groups.map((g) => g.color));
     const color = GROUP_COLORS.find((c) => !used.has(c)) ?? null;
-    s.groups.push({ id, name, color, home: home ?? null });
+    const parent = typeof parentId === "string" ? parentId : null;
+    s.groups.push({ id, name, color, home: home ?? null, parent });
     if (key) s.projects[key] = id;
     s.folds[foldKey(id, home)] = false;
   }, [home, unitMachine]);
@@ -466,6 +515,10 @@ export function deleteGroup(id) {
     .filter((k) => k.endsWith(`|${id}`))
     .map(foldOwner);
   changeGroups((st) => {
+    // Its children take its place under its own parent, never disappear with it.
+    for (const g of st.groups) {
+      if (g.parent === id && (g.home ?? null) === owner) g.parent = group.parent ?? null;
+    }
     st.groups = st.groups.filter((g) => !(g.id === id && (g.home ?? null) === owner));
     for (const k of keys) delete st.projects[k];
     for (const f of Object.keys(st.folds)) if (f.endsWith(`|${id}`)) delete st.folds[f];
@@ -512,7 +565,14 @@ async function migrateOld(stateNow) {
 
   const groups = old.groups
     .filter((g) => isObject(g) && typeof g.id === "string")
-    .map((g) => ({ ...g, home: g.home ?? null }));
+    .map((g) => ({ ...g, home: g.home ?? null }))
+    // A parent from the old shared list may name a folder on another machine; drop those.
+    .map((g) => ({
+      ...g,
+      parent: typeof g.parent === "string" &&
+        old.groups.some((o) => o?.id === g.parent && (o.home ?? null) === g.home)
+        ? g.parent : null,
+    }));
   const projects = isObject(old.projects) ? old.projects : {};
   const folds = isObject(old.folds) ? old.folds : {};
 

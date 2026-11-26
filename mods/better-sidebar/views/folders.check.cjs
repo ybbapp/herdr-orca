@@ -1,7 +1,9 @@
-// node mods/better-sidebar/views/folders.check.cjs: folder files are per machine and their writer survives Unicode.
+// node mods/better-sidebar/views/folders.check.cjs: folder files are per machine, their writer
+// survives Unicode, and nested folders carry a parent without unbounded or cyclic nesting.
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
+const vm = require("node:vm");
 
 const sourcePath = path.join(__dirname, "folders.js");
 const source = fs.readFileSync(sourcePath, "utf8");
@@ -55,7 +57,158 @@ function callArguments(text, name) {
   return calls;
 }
 
+// Runs the real folders.js in a sandbox with a fake herdr host: one in-memory file per machine.
+function loadFolders() {
+  const sharedState = {};
+  const host = {
+    appHome: () => "/home/me",
+    checking: () => false,
+    shared: (k) => sharedState[k],
+    setShared: (k, v) => { sharedState[k] = JSON.parse(JSON.stringify(v)); },
+    readTextFile: async () => null,
+    exec: async () => ({ code: 0, stdout: "/home/me\n" }),
+  };
+  const body = source
+    .replace(/^import [\s\S]*?;\r?\n/gm, "")
+    .replace(/^export /gm, "")
+    .replace(/^export \{[^}]*\};?$/gm, "")
+    + "\nObject.assign(globalThis, { readGroups, childrenOf, folderDepth, newGroupWith, deleteGroup, partOf, diskForm, parseText });";
+  const ctx = vm.createContext({ ...host });
+  vm.runInContext(body, ctx);
+  return ctx;
+}
+
+// Copied from the render rule (not from folders.js): walk parents on one machine with a
+// visited set; a revisit clamps the folder to top level. The test proves the exports obey this.
+function walkParent(groups, id) {
+  const g = groups.find((x) => x.id === id);
+  if (!g) return { id, parent: null, depth: 0 };
+  const m = g.home ?? null;
+  const byId = new Map(groups.filter((x) => (x.home ?? null) === m).map((x) => [x.id, x]));
+  const seen = new Set([id]);
+  let parent = g.parent ?? null;
+  let depth = 0;
+  while (parent) {
+    if (!byId.has(parent) || seen.has(parent)) return { id, parent: null, depth: 0 };
+    seen.add(parent);
+    depth += 1;
+    parent = byId.get(parent).parent ?? null;
+  }
+  return { id, parent: g.parent ?? null, depth };
+}
+
+// What the reference walk says the children of `parentId` on machine `m` are, in array order.
+function walkChildren(groups, m, parentId) {
+  return groups
+    .filter((g) => (g.home ?? null) === m)
+    .filter((g) => walkParent(groups, g.id).parent === (parentId ?? null))
+    .map((g) => g.id);
+}
+
+function checkNesting() {
+  const ctx = loadFolders();
+  const g = (id, parent, home = null) => ({ id, name: id, color: "ansi4", home, parent });
+  // The sandbox has its own Array prototype, so copy ids out before comparing.
+  const ids = (groups) => Array.from(groups, (x) => x.id);
+
+  // parent round-trips through partOf() and diskForm(), and old files (no parent) read as null.
+  const round = vm.runInContext(`(() => {
+    const next = { groups: [
+      { id: "a", name: "A", color: "ansi4", home: null, parent: null },
+      { id: "b", name: "B", color: "ansi6", home: null, parent: "a" },
+      { id: "c", name: "C", color: "ansi2", home: "vps", parent: "b" },
+    ], projects: {}, folds: {} };
+    const pa = partOf(null, next), pb = partOf("vps", next);
+    return { pa, pb, da: diskForm(null, pa), parsed: parseText(JSON.stringify(diskForm(null, pa)), null) };
+  })()`, ctx);
+  assert.deepEqual(JSON.parse(JSON.stringify(round.pa.groups.map((x) => [x.id, x.parent]))),
+    [["a", null], ["b", "a"]], "partOf must carry parent on this computer's folders");
+  assert.deepEqual(JSON.parse(JSON.stringify(round.pb.groups.map((x) => [x.id, x.parent]))),
+    [["c", "b"]], "partOf must carry parent through as-is");
+  assert.deepEqual(JSON.parse(JSON.stringify(round.da.groups.map((x) => x.parent))), [null, "a"],
+    "diskForm must keep parent");
+  assert.deepEqual(JSON.parse(JSON.stringify(round.parsed.groups.map((x) => x.parent))), [null, "a"],
+    "a written file must read back with the same parents");
+  const vpsBack = vm.runInContext(
+    `parseText(JSON.stringify(diskForm("vps", partOf("vps", { groups: [
+      { id: "c", name: "C", color: null, home: "vps", parent: "b" },
+    ], projects: {}, folds: {} }))), "vps")`, ctx);
+  assert.equal(vpsBack.groups[0].parent, null,
+    "a parent absent from the same machine's file must read as null, not cross machines");
+
+  const old = vm.runInContext(
+    `parseText(JSON.stringify({ version: 1, groups: [{ id: "old", name: "old", color: null, home: null }] }), null)`,
+    ctx);
+  assert.equal(old.groups[0].parent, null, "an old file without parent must read as null");
+
+  // childrenOf/folderDepth exist and match the renderer's own cycle walk.
+  assert.equal(typeof ctx.childrenOf, "function", "folders.js must export childrenOf");
+  assert.equal(typeof ctx.folderDepth, "function", "folders.js must export folderDepth");
+  const deep = { groups: [g("a"), g("b", "a"), g("c", "b"), g("d", "c"), g("e", "d")] };
+  assert.deepEqual(deep.groups.map((x) => ctx.folderDepth(deep, x.id)), [0, 1, 2, 2, 2],
+    "folderDepth must clamp at 2");
+
+  // Stable order is groups-array order, not sorted by id.
+  const order = { groups: [g("z", "p"), g("p"), g("a", "p")] };
+  assert.deepEqual(ids(ctx.childrenOf(order, null, "p")), ["z", "a"],
+    "childrenOf must keep groups-array order");
+
+  // Cycles are clamped to top level, never walked forever; a missing parent does the same.
+  const cyc = { groups: [g("x", "y"), g("y", "x"), g("lonely", "gone")] };
+  assert.deepEqual(cyc.groups.map((x) => walkParent(cyc.groups, x.id).depth), [0, 0, 0],
+    "the local walk must clamp a cycle and a missing parent to top level");
+  assert.deepEqual(cyc.groups.map((x) => ctx.folderDepth(cyc, x.id)), [0, 0, 0],
+    "folderDepth must clamp a cycle and a missing parent to top level");
+  assert.deepEqual(ids(ctx.childrenOf(cyc, null, null)), ["x", "y", "lonely"],
+    "cycle members and orphans are top-level children, not children of each other");
+  assert.deepEqual(ids(ctx.childrenOf(cyc, null, "x")), [],
+    "a cycle must not make one folder the child of another");
+  const self = { groups: [g("s", "s")] };
+  assert.equal(ctx.folderDepth(self, "s"), 0, "a self-parent must read as top level");
+  assert.deepEqual(ids(ctx.childrenOf(self, null, "s")), []);
+
+  // Parents are per machine: the same id on another machine is not a parent here.
+  const cross = { groups: [g("m1", null, null), g("c", "m1", "vps")] };
+  assert.equal(ctx.folderDepth(cross, "c"), 0, "a parent on another machine is ignored");
+  assert.deepEqual(ids(ctx.childrenOf(cross, "vps", null)), ["c"]);
+  assert.equal(ctx.folderDepth({ groups: [] }, "nope"), 0, "unknown id reads as depth 0");
+
+  // Every fixture's depth and children match the independent walk, including the clamp.
+  const fixtures = [deep, order, cyc, self, cross];
+  for (const f of fixtures) {
+    for (const x of f.groups) {
+      assert.equal(ctx.folderDepth(f, x.id), Math.min(walkParent(f.groups, x.id).depth, 2),
+        `folderDepth(${x.id}) must match the reference walk`);
+    }
+    for (const parentId of [null, ...f.groups.map((x) => x.id)]) {
+      const m = f.groups.find((x) => x.id === parentId)?.home ?? null;
+      assert.deepEqual(ids(ctx.childrenOf(f, m, parentId)),
+        walkChildren(f.groups, m, parentId),
+        `childrenOf(${parentId ?? "top"}) must match the reference walk`);
+    }
+  }
+
+  // newGroupWith nests under its last argument; deleteGroup moves its children up.
+  const root = ctx.newGroupWith(null, null, "root");
+  const kid = ctx.newGroupWith(null, null, "kid", null, root);
+  const grandkid = ctx.newGroupWith(null, null, "grandkid", null, kid);
+  let s = ctx.readGroups();
+  const of = (id) => s.groups.find((x) => x.id === id);
+  assert.equal(of(root).parent, null, "a folder without parentId is top level");
+  assert.equal(of(kid).parent, root, "newGroupWith must nest under parentId");
+  assert.equal(of(grandkid).parent, kid);
+  assert.deepEqual(ids(ctx.childrenOf(s, null, root)), [kid]);
+  assert.equal(ctx.folderDepth(s, grandkid), 2);
+  ctx.deleteGroup(kid);
+  s = ctx.readGroups();
+  assert.equal(ctx.readGroups().groups.some((x) => x.id === kid), false, "deleteGroup removes the folder");
+  assert.equal(s.groups.find((x) => x.id === grandkid).parent, root,
+    "deleteGroup must move children up to the deleted folder's parent");
+  assert.deepEqual(ids(ctx.childrenOf(s, null, root)), [grandkid]);
+}
+
 function check() {
+  checkNesting();
   const bodies = [
     ["pure ASCII", "Orca folders: notes, branches and tabs"],
     ["CJK", "文件夹 / 项目 / 工作树"],
@@ -108,6 +261,7 @@ function check() {
     "readGroups", "groupsOn", "unitMachineOf", "fileUnder", "newGroupWith", "deleteGroup",
     "setFold", "toggleFold", "foldOthers", "changeGroups", "machineHome", "readMachine",
     "reloadMachine", "readMachines", "migrateShared", "GROUP_COLORS", "groupTint",
+    "childrenOf", "folderDepth",
   ];
   for (const name of exports) {
     const pattern = new RegExp(
@@ -119,7 +273,7 @@ function check() {
 
 try {
   check();
-  console.log("folders: ok — base64, per-machine path, remote writes, reads, exports");
+  console.log("folders: ok — base64, per-machine path, remote writes, reads, exports, nested parents");
 } catch (err) {
   console.error(`folders: FAIL — ${err.message}`);
   process.exit(1);
