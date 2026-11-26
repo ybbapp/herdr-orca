@@ -14,6 +14,7 @@
     "cmd-shift-b": "better-sidebar.toggle-panel",
     "cmd-alt-]": "better-sidebar.next-space",
     "cmd-alt-[": "better-sidebar.prev-space",
+    "cmd-alt-n": "better-sidebar.new-space-here",
     "cmd-]": "better-sidebar.next-agent",
     "cmd-[": "better-sidebar.prev-agent",
     "cmd-w": "my-tabs.close-tab",
