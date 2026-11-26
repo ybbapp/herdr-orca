@@ -7,8 +7,10 @@ import { props, theme, closeOverlay, openOverlay } from "herdr";
 import { TEXT, SIZE, RADIUS, Icon } from "./ui.js";
 import {
   changeGroups,
+  childrenOf,
   deleteGroup,
   fileUnder,
+  folderDepth,
   foldOthers,
   groupsOn,
   isFolded,
@@ -30,18 +32,67 @@ const popup = (mode, extra, height = 220) =>
   openOverlay({ mod: "better-sidebar", kind: "popup", width: 260, height, props: { view: "groups", mode, ...extra } });
 
 // Names a new folder (made on machine `home`), or renames `group`.
-export const openNameDialog = (group = null, home = null) =>
-  openOverlay({ mod: "better-sidebar", kind: "dialog", width: 380, height: 150, props: { view: "groups", mode: "name", group, home } });
+export const openNameDialog = (group = null, home = null, parent = null) =>
+  openOverlay({ mod: "better-sidebar", kind: "dialog", width: 380, height: 150, props: { view: "groups", mode: "name", group, home, parent } });
+export const newFolderButton = ({ id, machine, parent }) => ({ id, icon: "folder-plus",
+  label: parent ? "New subfolder" : "New folder",
+  onClick: () => openNameDialog(null, machine ?? null, parent ?? null) });
 // `projects`: [{ key, name }] on the folder's machine, as the spaces list knows them now.
 export const openProjectPicker = (group, projects) =>
   popup("projects", { group, projects }, Math.min(420, 70 + projects.length * SIZE.menu));
 // `machine` and `shown`: the machine section it was opened in and the folders shown there.
 export const openGroupMenu = (group, projects, machine = null, shown = []) =>
-  popup("menu", { group, projects, machine, shown }, 255);
+  popup("menu", { group, projects, machine, shown }, 320);
 // "Move to folder" for one unit; my-menu opens it from a space's menu too. Only folders on
 // the unit's own machine are choices, so the height counts those and not every folder.
 export const openMoveMenu = (key, name, machine = null) =>
   popup("move", { key, name, machine }, Math.min(460, 112 + (groupsOn(readGroups(), machine ?? null).length + 1) * SIZE.menu));
+
+// "Move to folder" for a folder: only its own machine can hold the new parent, and the
+// folder itself and everything below it are not choices.
+export const openReparentMenu = (key, name, machine = null) =>
+  popup("reparent", { key, name, machine }, Math.min(460, 112 + (groupsOn(readGroups(), machine ?? null).length + 1) * SIZE.menu));
+
+// The folder id of self or an ancestor, for hiding a folder and its descendants.
+function underFolder(s, id, folder) {
+  const seen = new Set();
+  for (let at = id; at && !seen.has(at);) {
+    if (at === folder) return true;
+    seen.add(at);
+    at = s.groups.find((g) => g.id === at)?.parent ?? null;
+  }
+  return false;
+}
+
+// One machine's folders in tree order, with the indentation their folderDepth gives.
+function folderRows(s, m, except = null) {
+  const groups = groupsOn(s, m);
+  const out = [];
+  const shown = new Set();
+  const visit = (g) => {
+    if (shown.has(g.id) || (except && underFolder(s, g.id, except))) return;
+    shown.add(g.id);
+    out.push({ group: g, depth: folderDepth(s, g.id) });
+    for (const child of childrenOf(s, m, g.id)) visit(child);
+  };
+  for (const g of groups) if (folderDepth(s, g.id) === 0) visit(g);
+  for (const g of groups) visit(g);
+  return out;
+}
+
+// Changing a folder's parent writes only the file of the machine that owns the folder.
+export function setParent(id, parent) {
+  const s = readGroups();
+  const folder = s.groups.find((g) => g.id === id);
+  if (!folder) return;
+  const home = folder.home ?? null;
+  const target = s.groups.find((g) => g.id === parent);
+  if (parent && ((target?.home ?? null) !== home || underFolder(s, parent, id))) return;
+  changeGroups((st) => {
+    const g = st.groups.find((x) => x.id === id && (x.home ?? null) === home);
+    if (g) g.parent = parent ?? null;
+  }, [home]);
+}
 
 export class Groups {
   init(_props, cx) {
@@ -62,22 +113,25 @@ export class Groups {
 
   saveName() {
     const name = this.input.value().trim();
-    const { group, home } = props();
+    const { group, home, parent } = props();
     if (name) {
-      const before = readGroups();
-      const found = before.groups.find((x) => x.id === group);
-      changeGroups((s) => {
-        const g = s.groups.find((x) => x.id === group);
-        if (g) g.name = name;
-        else s.groups.push({ id: `g${Date.now().toString(36)}`, name, color: null, home: home ?? null });
-      }, [found ? (found.home ?? null) : (home ?? null)]);
+      const found = readGroups().groups.find((x) => x.id === group);
+      if (found) {
+        changeGroups((s) => {
+          const g = s.groups.find((x) => x.id === group);
+          if (g) g.name = name;
+        }, [found.home ?? null]);
+      } else {
+        newGroupWith(null, home ?? null, name, home ?? null, parent ?? null);
+      }
     }
     this.close();
   }
 
   render() {
     const mode = props().mode;
-    const body = mode === "name" ? this.nameView() : mode === "projects" ? this.projectsView() : mode === "move" ? this.moveView() : this.menuView();
+    const body = mode === "name" ? this.nameView() : mode === "projects" ? this.projectsView()
+      : mode === "move" ? this.moveView() : mode === "reparent" ? this.reparentView() : this.menuView();
     return body.id("groups-popup").track_focus(this.handle).on_key_down((e, cx) => {
       if (e.key === "escape") { cx.stop_propagation(); this.close(); }
     });
@@ -100,9 +154,9 @@ export class Groups {
         .child(button("group-save", renaming ? "Save" : "Create", true, () => this.saveName())));
   }
 
-  item(id, icon, label, action, { danger = false, dot = null, check = false, note = null } = {}) {
+  item(id, icon, label, action, { danger = false, dot = null, check = false, note = null, indent = 0 } = {}) {
     const t = theme();
-    return h_flex().id(id).h(SIZE.menu).flex_none().px(8).gap(9).items_center()
+    return h_flex().id(id).h(SIZE.menu).flex_none().px(8 + indent * 14).gap(9).items_center()
       .rounded(RADIUS.row).cursor_pointer().text_size(TEXT.menu).text_color(danger ? t.ansi1 : t.foreground)
       .hover((s) => s.bg(t.hover)).on_click(() => { this.close(); action(); })
       .child(div().w(14).flex_none().flex().items_center().justify_center()
@@ -157,6 +211,22 @@ export class Groups {
         .child(this.item("move-out", "pin-off", "Take out of folder", () => fileUnder(key, null, machine ?? null))));
   }
 
+  // Every folder on the folder's machine as a tree; top level is always a choice.
+  reparentView() {
+    const t = theme();
+    const { key, name, machine } = props();
+    const s = readGroups();
+    const folder = s.groups.find((g) => g.id === key);
+    const current = folder?.parent ?? null;
+    const rows = folderRows(s, machine ?? null, key);
+    return v_flex().w_full().p(5).gap(1).bg(t.popover).text_color(t.foreground)
+      .child(div().px(8).pt(6).pb(3).text_size(TEXT.caption).font_medium().text_color(t.dim).truncate().child(`Move ${name ?? "folder"} to`))
+      .child(this.item("reparent-none", "folder", "No folder (top level)", () => setParent(key, null), { check: current === null }))
+      .when(rows.length > 0, (el) => el.child(div().h(1).mx(4).my(2).bg(t.border)))
+      .children(rows.map(({ group: g, depth }) => this.item(`reparent-${g.id}`, null, g.name, () => setParent(key, g.id), {
+        dot: (g.color && t[g.color]) || t.dim, check: current === g.id, indent: depth })));
+  }
+
   menuView() {
     const t = theme();
     const { group, projects, machine, shown } = props();
@@ -179,7 +249,11 @@ export class Groups {
         .children([null, ...GROUP_COLORS].map(swatch)))
       .child(div().h(1).mx(4).my(2).bg(t.border))
       .child(this.item("group-rename", "settings", "Rename…", () => openNameDialog(group, folder?.home ?? null)))
+      .child(this.item("group-subfolder", "folder-plus", "New subfolder…", () => openNameDialog(null, folder?.home ?? null, group)))
       .child(this.item("group-add", "plus", "Add projects…", () => openProjectPicker(group, projects)))
+      .child(this.item("group-move", "folder", "Move to folder…", () => openReparentMenu(group, folder?.name, folder?.home ?? null)))
+      .when(Boolean(folder?.parent), (el) => el
+        .child(this.item("group-unparent", "pin-off", "Remove from parent", () => setParent(group, null))))
       .child(this.item("group-fold-others", "chevron-right", "Fold the others", () => foldOthers(group, machine ?? null, shown ?? [])))
       .child(div().h(1).mx(4).my(2).bg(t.border))
       .child(this.item("group-delete", "folder", "Delete folder", () => deleteGroup(group), { danger: true }));
