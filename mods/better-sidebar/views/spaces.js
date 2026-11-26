@@ -34,7 +34,7 @@ import { noteOf, openNote } from "./notes.js";
 import { SpaceAgents, inlineAgents, setInlineAgents } from "./space-agents.js";
 import { ORDER_KEY } from "./space-nav.js";
 import { groupTint, readGroups, groupsOn, isFolded, setFold, toggleFold, fileUnder, newGroupWith, openNameDialog, openProjectPicker, openGroupMenu } from "./groups.js";
-import { readMachines, reloadMachine, migrateShared, unitMachineOf } from "./folders.js";
+import { readMachines, refreshMachine, reloadMachine, migrateShared, unitMachineOf, dueRetries, retryWrite } from "./folders.js";
 
 const CARD_DELAY_MS = 450;
 const CARD_CLOSE_MS = 250;
@@ -188,9 +188,11 @@ export class Spaces {
         reloadMachine(null, cx);
       }
     });
-    cx.timer.every(30000, (cx) => {
+    // Remote homes cannot be watched from here: re-read them every 8s, redrawing only
+    // when a list really changed. An edit made there shows up within a few seconds.
+    cx.timer.every(8000, (cx) => {
       if (!window()?.visible) return;
-      for (const m of this.allMachines()) if (m) reloadMachine(m, cx);
+      for (const m of this.allMachines()) if (m) refreshMachine(m, cx);
     });
   }
 
@@ -202,7 +204,7 @@ export class Spaces {
     for (const m of all) {
       if (this.watched.has(m)) continue;
       this.watched.add(m);
-      if (m) reloadMachine(m, cx);
+      if (m) refreshMachine(m, cx);
     }
   }
 
@@ -210,9 +212,16 @@ export class Spaces {
   reloadWhenVisible(cx) {
     const visible = Boolean(window()?.visible);
     if (visible && this.wasVisible === false) {
-      for (const m of this.allMachines()) if (m) reloadMachine(m, cx);
+      for (const m of this.allMachines()) if (m) refreshMachine(m, cx);
     }
     this.wasVisible = visible;
+  }
+
+  // A write that failed (machine asleep, no HOME) is tried again with a growing gap,
+  // so it does not wait for the next edit. Only while the window is visible.
+  retryFailedWrites() {
+    if (!window()?.visible) return;
+    for (const m of dueRetries()) retryWrite(m);
   }
 
   checkNew(cx) {
@@ -228,6 +237,7 @@ export class Spaces {
     const ps = panes();
     this.trackFolderMachines(cx);
     this.reloadWhenVisible(cx);
+    this.retryFailedWrites();
     this.publishParents(sp, ps, cx);
     this.publishOrder();
     const places = sp.map((s) => {

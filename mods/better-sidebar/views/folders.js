@@ -34,6 +34,10 @@ const versions = new Map();
 const pending = new Map();
 // HOME of each machine, once asked.
 const homes = new Map();
+// Writes that failed (machine offline, no HOME): the list stays in memory and is tried
+// again with a growing gap, so an unreachable machine is not hammered but also is not
+// waiting for the next edit to catch up.
+const failed = new Map();
 // Reads wait for a migration that is deciding what these files should hold.
 let gate = Promise.resolve();
 
@@ -89,14 +93,9 @@ async function path(m) {
 }
 
 // Reads one machine's file once and replaces only what that machine owns.
-export async function readMachine(m, cx) {
-  m = machine(m);
-  if (loaded.has(m)) {
-    cx?.notify?.();
-    return;
-  }
+// Reads m's file into memory; true when the list this window shows changed.
+function readOnce(m) {
   if (reading.has(m)) return reading.get(m);
-
   const read = (async () => {
     await gate;
     const version = versions.get(m) ?? 0;
@@ -105,28 +104,48 @@ export async function readMachine(m, cx) {
       text = await readTextFile(await path(m), on(m));
     } catch {
       // Unreachable or no HOME: keep what this machine last showed.
-      return;
+      return false;
     }
     // A change landed while the file was being read: its copy in memory is newer.
-    if ((versions.get(m) ?? 0) !== version) return;
-    if (text === null) data.set(m, empty());
+    if ((versions.get(m) ?? 0) !== version) return false;
+    let next;
+    if (text === null) next = empty();
     else {
       const parsed = parseText(text, m);
       // Empty or invalid JSON keeps the last good list rather than blanking the window.
-      if (!parsed) return;
-      data.set(m, parsed);
+      if (!parsed) return false;
+      next = parsed;
     }
+    const before = JSON.stringify(data.get(m) ?? null);
     loaded.add(m);
+    if (before === JSON.stringify(next)) return false;
+    data.set(m, next);
     publish(readGroups());
     drainPending(m);
+    return true;
   })();
   reading.set(m, read);
-  try {
-    await read;
-  } finally {
-    reading.delete(m);
+  return read.finally(() => reading.delete(m));
+}
+
+export async function readMachine(m, cx) {
+  m = machine(m);
+  if (loaded.has(m)) {
+    cx?.notify?.();
+    return;
   }
+  await readOnce(m);
   cx?.notify?.();
+}
+
+// Reads a machine's file again and redraws only when its list actually differs: the
+// remote poll can then run often without costing a window redraw every time.
+export function refreshMachine(m, cx) {
+  if (checking()) return;
+  m = machine(m);
+  cx.spawn(async (cx) => {
+    if (await readOnce(m)) cx.notify();
+  });
 }
 
 // Reads one machine's file again, for a list edited on that machine while this runs.
@@ -331,6 +350,34 @@ function queueWrite(m, next, gated = true) {
   return run;
 }
 
+// A failed write backs off: 2s, 4s, 8s, ... up to a minute.
+function noteWrite(m, ok) {
+  if (ok) {
+    failed.delete(m);
+    return;
+  }
+  const f = failed.get(m) ?? { attempts: 0, nextAt: 0 };
+  f.attempts += 1;
+  f.nextAt = Date.now() + Math.min(60000, 2000 * 2 ** Math.min(f.attempts - 1, 5));
+  failed.set(m, f);
+}
+
+// Machines whose last write failed and whose next attempt is due.
+export function dueRetries() {
+  const now = Date.now();
+  return [...failed].filter(([, f]) => f.nextAt <= now).map(([m]) => m);
+}
+
+// Tries a machine's latest list again; the caller (the list's own timer) decides when.
+export function retryWrite(m) {
+  const next = data.get(machine(m));
+  if (!next) return;
+  queueWrite(machine(m), next, false).then((ok) => noteWrite(machine(m), ok));
+}
+
+// Whether some machine's list still differs from its file.
+export const hasFailedWrites = () => failed.size > 0;
+
 // Applies a change to the in-memory machine views first, publishes it once, then writes
 // the touched machines in order.
 export function changeGroups(fn, ms) {
@@ -347,7 +394,7 @@ export function changeGroups(fn, ms) {
   }
   publish(readGroups());
   for (const m of touched) {
-    if (loaded.has(m)) queueWrite(m, data.get(m));
+    if (loaded.has(m)) queueWrite(m, data.get(m)).then((ok) => noteWrite(m, ok));
   }
 }
 
@@ -361,7 +408,7 @@ function drainPending(m) {
   data.set(m, partOf(m, merged));
   versions.set(m, (versions.get(m) ?? 0) + 1);
   publish(readGroups());
-  queueWrite(m, data.get(m));
+  queueWrite(m, data.get(m)).then((ok) => noteWrite(m, ok));
 }
 
 // Folders belonging to one machine.
