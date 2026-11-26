@@ -34,8 +34,7 @@ import { noteOf, openNote } from "./notes.js";
 import { SpaceAgents, inlineAgents, setInlineAgents } from "./space-agents.js";
 import { ORDER_KEY } from "./space-nav.js";
 import { groupTint, readGroups, groupsOn, isFolded, setFold, toggleFold, fileUnder, newGroupWith, openNameDialog, openProjectPicker, openGroupMenu } from "./groups.js";
-import { machineOfKey } from "./groups.js";
-import { readMachines, reloadMachine, migrateShared, unitMachineOf, changeGroups } from "./folders.js";
+import { readMachines, reloadMachine, migrateShared, unitMachineOf } from "./folders.js";
 
 const CARD_DELAY_MS = 450;
 const CARD_CLOSE_MS = 250;
@@ -149,7 +148,8 @@ export class Spaces {
         const req = shared("better-sidebar.forget-project");
         if (!req || req.nonce === seen) continue;
         seen = req.nonce;
-        fileUnder(req.key, null, unitMachineOf(req.key));
+        // The folder's machine owns the entry; fall back to the unit's machine.
+        fileUnder(req.key, null, "home" in req ? req.home : unitMachineOf(req.key));
         cx.notify();
       }
     });
@@ -160,6 +160,7 @@ export class Spaces {
     migrateShared(readGroups(), cx);
     readMachines(this.allMachines(), cx);
     this.watchFolders(cx);
+    this.wasVisible = window()?.visible ?? null;
     cx.timer.every(15000, (cx) => this.refreshMachines(cx));
     // `git status` walks the whole tree, on another machine a process there:
     // only when its answer could have changed (see `due`).
@@ -176,29 +177,42 @@ export class Spaces {
     });
   }
 
-  // A file's folder on each machine changes when that machine's list is written: local
-  // ones through watchFolder; a remote one is polled (its list changes only on edits).
+  // Only this computer's data folder can be watched from here. Remote lists change only
+  // when someone edits them, so ask those machines again at a slow pace, and only while
+  // the window is visible: a hidden window has nothing to redraw.
   watchFolders(cx) {
-    const data = (m) => (m ? null : `${appHome()}/data`);
-    if (!this.watched) this.watched = new Set();
-    cx.timer.every(5000, (cx) => {
-      for (const m of this.allMachines()) {
-        if (this.watched.has(m)) continue;
-        this.watched.add(m);
-        if (!m) {
-          cx.spawn(async (cx) => {
-            for (;;) {
-              await watchFolder(data(m));
-              reloadMachine(m, cx);
-            }
-          });
-        }
+    this.watched = new Set(this.allMachines());
+    cx.spawn(async (cx) => {
+      for (;;) {
+        await watchFolder(`${appHome()}/data`);
+        reloadMachine(null, cx);
       }
     });
-    // Remote homes are not watchable from here; read a remote list again every half minute.
     cx.timer.every(30000, (cx) => {
+      if (!window()?.visible) return;
       for (const m of this.allMachines()) if (m) reloadMachine(m, cx);
     });
+  }
+
+  // A machine can show up with no open space (its list still has folders), so read its
+  // file once when it first appears instead of polling every machine every few seconds.
+  trackFolderMachines(cx) {
+    const all = this.allMachines();
+    for (const m of this.watched) if (!all.includes(m)) this.watched.delete(m);
+    for (const m of all) {
+      if (this.watched.has(m)) continue;
+      this.watched.add(m);
+      if (m) reloadMachine(m, cx);
+    }
+  }
+
+  // Edits made on a machine while this window was hidden are picked up when it returns.
+  reloadWhenVisible(cx) {
+    const visible = Boolean(window()?.visible);
+    if (visible && this.wasVisible === false) {
+      for (const m of this.allMachines()) if (m) reloadMachine(m, cx);
+    }
+    this.wasVisible = visible;
   }
 
   checkNew(cx) {
@@ -212,6 +226,8 @@ export class Spaces {
     this.updateColors(sp);
     for (const s of sp) if (!this.shown.has(s.id)) this.born[s.id] ??= now;
     const ps = panes();
+    this.trackFolderMachines(cx);
+    this.reloadWhenVisible(cx);
     this.publishParents(sp, ps, cx);
     this.publishOrder();
     const places = sp.map((s) => {
@@ -226,7 +242,7 @@ export class Spaces {
       };
     });
     if (this.settings.pull_request_status) this.prObserver.refresh(places, cx);
-    const due = this.due(now, sp, ps);
+    const due = this.due(now, sp, ps, cx);
     if (due.size) this.refreshGit(due, cx);
     this.askIcons(now, cx);
     if (sp.some((s) => !this.shown.has(s.id))) cx.notify();
@@ -235,7 +251,7 @@ export class Spaces {
   // Places whose git could have changed: new ones (a new space, a cd), where a
   // command or an agent's turn just ended (a checkout, a commit, edits), those on
   // a machine that is back, and repos in view whose fallback is due.
-  due(now, spaceList, paneList) {
+  due(now, spaceList, paneList, cx) {
     const places = Object.create(null);
     for (const space of spaceList) places[space.id] = checkoutKey(space, paneList);
     const used = new Set(Object.values(places).filter((key) => JSON.parse(key)[1]));
@@ -244,7 +260,7 @@ export class Spaces {
     this.addChangedBranches(due, now, spaceList, paneList, places);
     this.addRevisited(due, places, used);
     this.addFinishedWork(due, spaceList, paneList, places, used);
-    this.addReconnected(due, used);
+    this.addReconnected(due, used, cx);
     this.addFallbacks(due, now, used);
     return due;
   }
@@ -288,10 +304,12 @@ export class Spaces {
     this.busy = busy;
   }
 
-  addReconnected(due, used) {
+  addReconnected(due, used, cx) {
     for (const machine of machines()) {
       const ready = machine.layout === "ready";
       if (ready && this.ready[machine.name] === false) {
+        // It may have edited its folder list while disconnected: read that once now.
+        if (machine.name) reloadMachine(machine.name, cx);
         for (const key of used) if (JSON.parse(key)[0] === machine.name) due.add(key);
       }
       this.ready[machine.name] = ready;
@@ -529,13 +547,11 @@ export class Spaces {
     const list = sp
       .map((w, i) => ({ w, i, g: this.git[checkoutKey(w, ps)] ?? null }))
       .filter((r) => this.shown.has(r.w.id));
-    // Each space's folder unit (a repo, or the space itself) and where those units live.
+    // Each space's folder unit (a repo, or the space itself).
     this.unitKey = {};
-    this.unitMachine = {};
     for (const r of list) {
       const k = this.keyOf(r);
       this.unitKey[r.w.id] = k;
-      this.unitMachine[k] = r.w.machine ?? null;
     }
     const mains = new Set(list.filter((r) => r.g && !r.g.linked).map((r) => r.g.repo));
     const nested = (r) => r.g?.linked && mains.has(r.g.repo);
@@ -612,18 +628,19 @@ export class Spaces {
 
   // ── Your project groups (views/groups.js) ─────────────────────────────────
 
-  // Repositories open as spaces, for the "Add projects" picker.
-  knownProjects() {
+  // Units that can live on machine m, for the "Add projects" picker and folder menu:
+  // a unit is filed on the machine it lives on, so none from another machine can be picked.
+  knownProjects(m = null) {
     const ps = panes();
     const seen = new Map();
-    for (const w of spaces()) {
+    for (const w of spaces().filter((x) => (x.machine ?? null) === (m ?? null))) {
       const g = this.git[checkoutKey(w, ps)];
       if (!g?.repo) {
-        if (this.shown.has(w.id)) seen.set(`space:${w.id}`, { key: `space:${w.id}`, name: w.machine ? `${w.name} (${w.machine})` : w.name });
+        if (this.shown.has(w.id)) seen.set(`space:${w.id}`, { key: `space:${w.id}`, name: w.name });
         continue;
       }
-      const label = w.machine ? `${g.name} (${w.machine})` : g.name;
-      if (!seen.has(g.repo) || !g.linked) seen.set(g.repo, { key: g.repo, name: label });
+      // Only this machine's units are listed, so its name is not needed to tell them apart.
+      if (!seen.has(g.repo) || !g.linked) seen.set(g.repo, { key: g.repo, name: g.name });
     }
     return [...seen.values()].sort((a, b) => a.name.localeCompare(b.name));
   }
@@ -666,7 +683,12 @@ export class Spaces {
 
   // Every machine this window shows, this computer first.
   allMachines() {
-    return [...new Set([null, ...spaces().map((s) => s.machine ?? null), ...this.machines.map((m) => m.name)])];
+    // machines() knows every machine, including ones with no open space; spaces() catches a
+    // remote whose layout isn't readable yet. This computer is always the first entry.
+    const remote = [...new Set([...machines().map((m) => m.name), ...spaces().map((s) => s.machine ?? null)])]
+      .filter(Boolean)
+      .sort();
+    return [null, ...remote];
   }
 
   // Folders under machine m: exactly that machine's own list.
@@ -713,8 +735,6 @@ export class Spaces {
   groupHeader(group, m, ids, folded, shown, t) {
     const tag = `${group.id}@${m ?? "local"}`;
     const target = this.isTarget({ group: group.id, m });
-    // A folder lives on exactly one machine's list, shown only under that machine.
-    const others = [];
     const summary = folded && inlineAgents() ? this.agents.folderSummary(ids, t) : null;
     return h_flex()
       .id(`group-${tag}`)
@@ -731,7 +751,8 @@ export class Spaces {
       // A double-click renames: its second click puts the fold back first.
       .on_click((e) => {
         toggleFold(group.id, m);
-        if (e.click_count === 2) openNameDialog(group.id);
+        // Renaming writes the folder's own machine, not whichever section was clicked.
+        if (e.click_count === 2) openNameDialog(group.id, group.home ?? null);
       })
       .on_mouse_down("right", () => this.groupMenu(group, m, shown))
       .on_mouse_move((_e, cx) => this.dragOver({ group: group.id, m }, m, cx, folded))
@@ -739,7 +760,7 @@ export class Spaces {
       .child(Icon(`chevron-${folded ? "right" : "down"}`, 12).text_color(t.dim))
       .child(Icon("folder", 15).text_color((group.color && t[group.color]) || t.muted))
       .child(div().min_w(0).truncate().font_semibold().text_color(t.foreground)
-        .tooltip(others.length ? `${group.name} · from ${others.join(", ")}` : group.name).child(group.name))
+        .tooltip(group.name).child(group.name))
       .child(div().flex_1())
       .when(Boolean(summary), (el) => el.child(summary))
       .child(div().flex_none().text_size(TEXT.caption).text_color(t.dim).child(String(ids.length)))
@@ -748,7 +769,7 @@ export class Spaces {
   }
 
   groupMenu(group, m, shown) {
-    openGroupMenu(group.id, this.knownProjects(), m, shown.map((g) => g.id));
+    openGroupMenu(group.id, this.knownProjects(m), m, shown.map((g) => g.id));
   }
 
   emptyGroupRow(group, m, t) {
@@ -767,7 +788,7 @@ export class Spaces {
       .when(target, (el) => el.border_1().border_color(t.accent))
       .cursor_pointer()
       .hover((s) => s.text_color(t.foreground))
-      .on_click(() => openProjectPicker(group.id, this.knownProjects()))
+      .on_click(() => openProjectPicker(group.id, this.knownProjects(m)))
       .on_mouse_move((_e, cx) => this.dragOver({ group: group.id, m }, m, cx))
       .on_mouse_up("left", (_e, cx) => this.dropOn({ group: group.id, m }, cx))
       .child(this.dragging ? "Drop it here" : "Empty · drag a space here");
@@ -869,10 +890,14 @@ export class Spaces {
   dropOn(target, cx) {
     if (this.pressed == null || !this.isTarget(target)) return;
     const key = this.unitKey?.[spaces()[this.pressed]?.id];
-    // The folder stays on the machine it was made on: filing writes that machine's file.
-    const m = target.group ? (readGroups().groups.find((g) => g.id === target.group)?.home ?? null) : (target.m ?? null);
+    // Filing writes the folder's own machine. Taking a unit out writes the machine of the
+    // folder it was in (its old file is the one that held the entry), falling back to the
+    // section it was dropped in when it wasn't in a folder.
+    const s = readGroups();
+    const owner = s.groups.find((g) => g.id === s.projects[key]);
+    const m = target.group ? (s.groups.find((g) => g.id === target.group)?.home ?? null) : (target.m ?? null);
     if (key && target.group) fileUnder(key, target.group, m);
-    else if (key && target.unfiled) fileUnder(key, null, m);
+    else if (key && target.unfiled) fileUnder(key, null, owner?.home ?? m);
     else if (key && target.fresh) openNameDialog(newGroupWith(key, target.m ?? null, "New folder", m), target.m ?? null);
     this.endDrag();
     cx.notify();
@@ -1418,8 +1443,10 @@ export class Spaces {
             const target = groups.find((g) => g.id === projects[there]);
             const group = target ? target.id : null;
             if ((projects[key] ?? null) !== group) {
-              // Filing into a row's folder writes that folder's machine, not the space's.
-              const m = target ? (target.home ?? null) : (source.machine ?? null);
+              // Filing into a row's folder writes that folder's machine; taking it out of a
+              // folder writes the machine of the folder it was in, not the space's.
+              const owner = groups.find((g) => g.id === projects[key]);
+              const m = target ? (target.home ?? null) : (owner?.home ?? (source.machine ?? null));
               fileUnder(key, group, m);
             }
           }
