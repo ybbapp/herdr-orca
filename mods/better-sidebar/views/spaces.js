@@ -35,9 +35,12 @@ import { SpaceAgents, inlineAgents, setInlineAgents } from "./space-agents.js";
 import { ORDER_KEY } from "./space-nav.js";
 import { groupTint, readGroups, groupsOn, isFolded, setFold, toggleFold, fileUnder, newGroupWith, openNameDialog, openProjectPicker, openGroupMenu } from "./groups.js";
 import { readMachines, refreshMachine, reloadMachine, migrateShared, unitMachineOf, dueRetries, retryWrite } from "./folders.js";
+import * as folderData from "./folders.js";
+import * as groupUi from "./groups.js";
 
 const CARD_DELAY_MS = 450;
 const CARD_CLOSE_MS = 250;
+const FOLDER_STEP = 14;
 
 // A repo's working folder, from the [machine, git common dir] key.
 const repoRoot = (g) => JSON.parse(g.repo)[1].replace(/\/\.git\/?$/, "");
@@ -46,6 +49,58 @@ const projectOf = (w, g) => (g?.repo ? (shared("projects.settings") ?? {})[JSON.
 // The name a row shows: a space you named keeps it; a project's main checkout shows its display name.
 const shownName = (w, g) => (!w.named && g && !g.linked && projectOf(w, g)?.name) || w.name;
 const rowHeight = ({ tree }) => (tree ? 28 : 30);
+
+// The tree helpers are being added next door. Until they land, this local copy keeps the
+// sidebar loading and follows the same parent/cycle rules; once present, theirs wins.
+const childGroupsOf = (s, m, parentId) => {
+  if (typeof folderData.childrenOf === "function") {
+    try {
+      const found = folderData.childrenOf(s, m, parentId);
+      if (Array.isArray(found)) return found;
+    } catch {
+      /* Fall back below while the sibling helper is unavailable. */
+    }
+  }
+  const grounded = s.groups.filter((g) => (g.home ?? null) === (m ?? null));
+  const byId = new Map(grounded.map((g) => [g.id, g]));
+  // A parent that is missing or part of a cycle puts the folder back at top level.
+  const place = (g) => {
+    const seen = new Set([g.id]);
+    let parent = g.parent ?? null;
+    while (parent) {
+      const p = byId.get(parent);
+      if (!p || seen.has(parent)) return null;
+      seen.add(parent);
+      parent = p.parent ?? null;
+    }
+    return g.parent ?? null;
+  };
+  return grounded.filter((g) => place(g) === (parentId ?? null));
+};
+
+// Depth is a display concern: ask folders.js, but keep the walk's own depth if the sibling
+// helper is unavailable. Either way, three levels are all the sidebar draws.
+const folderDepthOf = (s, id, fallback) => {
+  if (typeof folderData.folderDepth === "function") {
+    try {
+      const depth = folderData.folderDepth(s, id);
+      if (Number.isFinite(depth)) return Math.max(0, Math.min(2, depth));
+    } catch {
+      /* Fall back to the tree walk below. */
+    }
+  }
+  return Math.max(0, Math.min(2, fallback));
+};
+
+const newFolderButtonOf = (props) => {
+  if (typeof groupUi.newFolderButton === "function") return groupUi.newFolderButton(props);
+  return {
+    id: props.id,
+    icon: "folder-plus",
+    label: props.parent ? "New subfolder" : "New folder",
+    onClick: () => openNameDialog(null, props.machine ?? null, props.parent ?? null),
+  };
+};
 
 // Watches and terminal events handle most changes. Poll visible repositories
 // occasionally to catch edits and commits made outside Herdr.
@@ -97,6 +152,7 @@ export class Spaces {
     this.born = {};
     this.pressed = null;
     this.over = null;
+    this.hoverFolder = null;
     this.machines = [];
     this.iconAt = {}; // repo key -> last icon lookup
     this.remoteHome = {}; // machine -> its home folder, for new spaces
@@ -136,9 +192,14 @@ export class Spaces {
     } catch {
       /* Ignore invalid saved UI state. */
     }
-    // "better-sidebar.new-group" in keys.json asks for a new folder's name.
+    // "better-sidebar.new-group" in keys.json asks for a new folder's name;
+    // "better-sidebar.new-space-here" starts in the focused space's folder.
     cx.spawn(async () => {
-      for (;;) if ((await nextCommand()) === "new-group") openNameDialog(null, this.focusedMachine());
+      for (;;) {
+        const command = await nextCommand();
+        if (command === "new-group") openNameDialog(null, this.focusedMachine());
+        else if (command === "new-space-here") this.newSpaceHere();
+      }
     });
     // project-settings removing a project asks the list here to drop it from its file too.
     cx.spawn(async (cx) => {
@@ -465,7 +526,8 @@ export class Spaces {
   // Space ids top to bottom as drawn: machines, your groups, repos with their
   // worktrees. Folded rows keep their spaces in place.
   navOrder() {
-    const { projects } = readGroups();
+    const s = readGroups();
+    const { projects } = s;
     const units = [];
     for (const r of this.drawn ?? []) {
       const ids = this.rowIds(r);
@@ -474,8 +536,9 @@ export class Spaces {
     }
     const inGroup = (u, id) => projects[u.key] === id;
     const byGroup = (us, m) => {
-      const shown = this.shownGroups(m);
-      return [...shown.flatMap((gr) => us.filter((u) => inGroup(u, gr.id))), ...us.filter((u) => !shown.some((gr) => inGroup(u, gr.id)))];
+      const shown = this.folderOrder(m, s);
+      return [...shown.flatMap(({ group }) => us.filter((u) => inGroup(u, group.id))),
+        ...us.filter((u) => !shown.some(({ group }) => inGroup(u, group.id)))];
     };
     const remote = [...new Set(units.map((u) => u.m).filter(Boolean))].sort();
     return [...new Set([null, ...remote].flatMap((m) => byGroup(units.filter((u) => u.m === m), m)).flatMap((u) => u.ids))];
@@ -706,6 +769,48 @@ export class Spaces {
     return groupsOn(readGroups(), m);
   }
 
+  // Folders under machine m as a tree, depth-first and at most three levels deep. A folder
+  // with a missing parent is drawn at top level, and a cycle never repeats a folder.
+  folderOrder(m, s = readGroups()) {
+    const out = [];
+    const seen = new Set();
+    const roots = childGroupsOf(s, m, null);
+    const pending = [];
+    for (let i = roots.length - 1; i >= 0; i -= 1) pending.push({ group: roots[i], depth: 0 });
+    while (pending.length) {
+      const { group, depth } = pending.pop();
+      if (seen.has(group.id)) continue;
+      seen.add(group.id);
+      out.push({ group, depth: Math.min(depth, 2) });
+      const children = childGroupsOf(s, m, group.id);
+      for (let i = children.length - 1; i >= 0; i -= 1) pending.push({ group: children[i], depth: depth + 1 });
+    }
+    const missed = [];
+    for (const group of groupsOn(s, m)) {
+      if (seen.has(group.id)) continue;
+      seen.add(group.id);
+      // A missing parent or a cycle: keep the folder at top level rather than losing it.
+      missed.push({ group, depth: 0 });
+    }
+    out.unshift(...missed);
+    return out;
+  }
+
+  // A folder's spaces plus every space in its subfolders: what a folded header covers.
+  folderIds(group, m, s, seenOutside = new Set()) {
+    const ids = [];
+    const seen = new Set(seenOutside);
+    const pending = [group];
+    while (pending.length) {
+      const folder = pending.pop();
+      if (seen.has(folder.id)) continue;
+      seen.add(folder.id);
+      for (const r of this.drawn ?? []) if (s.projects[this.keyOf(r)] === folder.id) ids.push(...this.rowIds(r));
+      pending.push(...childGroupsOf(s, m, folder.id));
+    }
+    return ids;
+  }
+
   // A machine's rows under its folders, in folder order; Unfiled follows. While one of its
   // spaces is dragged, a zone at the end makes a new folder with it.
   groupedRows(rows, t, m) {
@@ -719,20 +824,53 @@ export class Spaces {
     }
     const dragging = this.dragging && this.dragMachine() === m;
     const out = [];
-    for (const group of shown) {
-      const mine = units.filter((u) => s.projects[u.key] === group.id).flatMap((u) => u.rows);
+    const ancestorsFolded = (group) => {
+      const seen = new Set([group.id]);
+      let parent = group.parent ?? null;
+      while (parent) {
+        const above = s.groups.find((g) => g.id === parent && (g.home ?? null) === m);
+        if (!above || seen.has(above.id)) return false;
+        if (isFolded(s, above.id, m)) return true;
+        seen.add(above.id);
+        parent = above.parent ?? null;
+      }
+      return false;
+    };
+    for (const { group, depth: walked } of this.folderOrder(m, s)) {
+      if (ancestorsFolded(group)) continue;
+      const depth = folderDepthOf(s, group.id, walked);
       const folded = isFolded(s, group.id, m);
       const tag = `${group.id}@${m ?? "local"}`;
       const tint = groupTint(t, group.color);
-      const ids = mine.flatMap((r) => this.rowIds(r));
-      // The header and its projects share one block, tinted with the folder's color.
-      const sub = folded ? null : { head: `ghead-${tag}`, rows: mine.map((r) => ({ key: `grow-${r.w.id}`, ids: this.rowIds(r) })) };
+      const ids = this.folderIds(group.id, m, s);
+      const children = childGroupsOf(s, m, group.id);
+      const mine = units.filter((u) => s.projects[u.key] === group.id).flatMap((u) => u.rows);
+      const rows = folded ? [] : mine.map((r) => ({ key: `grow-${r.w.id}`, ids: this.rowIds(r) }));
+      const inner = [this.sized(this.groupHeader(group, m, ids, folded, t), `ghead-${tag}`)];
+      const following = [];
+      if (!folded) {
+        if (mine.length) {
+          inner.push(v_flex().flex_none().pl(FOLDER_STEP * (depth + 1))
+            .children(mine.map((r) => this.sized(this.row(r, t), `grow-${r.w.id}`))));
+        } else if (!children.length) {
+          inner.push(this.emptyGroupRow(group, m, t, depth));
+        }
+        for (const child of children) {
+          const childTag = `${child.id}@${m ?? "local"}`;
+          if (ancestorsFolded(child) || isFolded(s, child.id, m)) continue;
+          following.push({
+            key: `ghead-${childTag}`,
+            ids: this.folderIds(child, m, s, new Set([group.id])),
+          });
+          following.push(...units.filter((u) => s.projects[u.key] === child.id).flatMap((u) => u.rows)
+            .map((r) => ({ key: `grow-${r.w.id}`, ids: this.rowIds(r) })));
+        }
+      }
+      const sub = folded ? null : { head: `ghead-${tag}`, rows: [...rows, ...following] };
       out.push(this.own(v_flex().id(`group-block-${tag}`).flex_none().mt(4).rounded(9)
+        .pl(FOLDER_STEP * depth)
         .when(Boolean(tint), (el) => el.bg(tint).pb(folded ? 0 : 4))
-        .child(this.sized(this.groupHeader(group, m, ids, folded, shown, t), `ghead-${tag}`))
-        .when(!folded, (el) => el.child(mine.length
-          ? v_flex().flex_none().pl(16).children(mine.map((r) => this.sized(this.row(r, t), `grow-${r.w.id}`)))
-          : this.emptyGroupRow(group, m, t))), ids, sub));
+        .children(inner), ids, sub));
     }
     const rest = units.filter((u) => !shown.some((g) => g.id === s.projects[u.key])).flatMap((u) => u.rows);
     // Loose spaces sit beside the folders; only a drag shows where to take one out.
@@ -742,10 +880,13 @@ export class Spaces {
     return out;
   }
 
-  groupHeader(group, m, ids, folded, shown, t) {
+  groupHeader(group, m, ids, folded, t) {
     const tag = `${group.id}@${m ?? "local"}`;
     const target = this.isTarget({ group: group.id, m });
     const summary = folded && inlineAgents() ? this.agents.folderSummary(ids, t) : null;
+    const hovered = this.hoverFolder === tag;
+    const newSpace = () => this.newSpaceIn(group.id);
+    const newFolder = newFolderButtonOf({ id: `group-new-in-${tag}`, machine: m, parent: group.id });
     return h_flex()
       .id(`group-${tag}`)
       .h(30)
@@ -758,13 +899,19 @@ export class Spaces {
       .cursor_pointer()
       .when(target, (el) => el.bg(t.accent + "33").border_1().border_color(t.accent))
       .when(!target, (el) => el.hover((s) => s.bg(t.hover)))
+      .on_hover((on, cx) => {
+        const next = on ? tag : null;
+        if (this.hoverFolder === next) return;
+        this.hoverFolder = next;
+        cx.notify();
+      })
       // A double-click renames: its second click puts the fold back first.
       .on_click((e) => {
         toggleFold(group.id, m);
         // Renaming writes the folder's own machine, not whichever section was clicked.
         if (e.click_count === 2) openNameDialog(group.id, group.home ?? null);
       })
-      .on_mouse_down("right", () => this.groupMenu(group, m, shown))
+      .on_mouse_down("right", () => this.groupMenu(group, m))
       .on_mouse_move((_e, cx) => this.dragOver({ group: group.id, m }, m, cx, folded))
       .on_mouse_up("left", (_e, cx) => this.dropOn({ group: group.id, m }, cx))
       .child(Icon(`chevron-${folded ? "right" : "down"}`, 12).text_color(t.dim))
@@ -773,23 +920,27 @@ export class Spaces {
         .tooltip(group.name).child(group.name))
       .child(div().flex_1())
       .when(Boolean(summary), (el) => el.child(summary))
+      .when(hovered, (el) => el.child(IconButton({ id: `group-space-new-${tag}`, icon: "plus",
+        label: `New space in ${group.name}`, iconSize: 12, muted: true, onClick: newSpace }).size(20)))
+      .when(hovered, (el) => el.child(IconButton({ id: newFolder.id, icon: newFolder.icon,
+        label: newFolder.label, iconSize: 12, muted: true, onClick: newFolder.onClick }).size(20)))
       .child(div().flex_none().text_size(TEXT.caption).text_color(t.dim).child(String(ids.length)))
       .child(IconButton({ id: `group-menu-${tag}`, icon: "ellipsis", label: "Folder options", iconSize: 13, muted: true,
-        onClick: () => this.groupMenu(group, m, shown) }));
+        onClick: () => this.groupMenu(group, m) }));
   }
 
-  groupMenu(group, m, shown) {
-    openGroupMenu(group.id, this.knownProjects(m), m, shown.map((g) => g.id));
+  groupMenu(group, m) {
+    openGroupMenu(group.id, this.knownProjects(m), m, this.folderOrder(m).map((x) => x.group.id));
   }
 
-  emptyGroupRow(group, m, t) {
+  emptyGroupRow(group, m, t, depth = 0) {
     const target = this.isTarget({ group: group.id, m });
     return div()
       .id(`group-empty-${group.id}@${m ?? "local"}`)
       .h(26)
       .flex_none()
       .mx(4)
-      .pl(27)
+      .pl(27 + FOLDER_STEP * depth)
       .flex()
       .items_center()
       .rounded(6)
@@ -933,6 +1084,42 @@ export class Spaces {
     run("space.new", { machine: m ?? "", ...(folder ? { folder } : {}) });
   }
 
+  // A folder's first space, as the live folder a new space there starts in.
+  folderStart(group) {
+    const s = readGroups();
+    const keys = new Set(Object.keys(s.projects).filter((key) => s.projects[key] === group.id));
+    // A project's main checkout is the first row for its unit, never a worktree.
+    const first = (this.drawn ?? []).find((r) => keys.has(this.keyOf(r)) && !r.tree);
+    if (!first) return null;
+    const live = focused()?.space === first.w.id ? focused()?.cwd : null;
+    return live || spaceFolder(first.w, panes()) || first.w.folder || null;
+  }
+
+  // A new space on a folder's machine, starting in the folder's first project (else
+  // that machine's home). The folder header's "+" and the shortcut both come here.
+  newSpaceIn(folderId) {
+    const s = readGroups();
+    const group = s.groups.find((g) => g.id === folderId);
+    if (!group) return this.newSpace(this.focusedMachine());
+    const m = group.home ?? null;
+    const folder = this.folderStart(group);
+    if (folder) return run("space.new", { machine: m ?? "", folder });
+    const fallback = m ? this.remoteHome[m] : home();
+    run("space.new", { machine: m ?? "", ...(fallback ? { folder: fallback } : {}) });
+  }
+
+  // The shortcut starts in the focused space's folder; without one, it behaves like New space.
+  newSpaceHere() {
+    const f = focused();
+    const w = spaces().find((x) => x.id === f?.space) ?? spaces().find((x) => x.active);
+    if (!w) return this.newSpace(this.focusedMachine());
+    const s = readGroups();
+    const key = this.unitKey?.[w.id] ?? (this.git[checkoutKey(w, panes())]?.repo ?? `space:${w.id}`);
+    const folder = s.projects[key];
+    if (folder && s.groups.some((g) => g.id === folder)) this.newSpaceIn(folder);
+    else this.newSpace(w.machine ?? null);
+  }
+
   machineLoading(m) {
     const layout = machines().find((k) => k.name === m)?.layout;
     return (
@@ -1023,6 +1210,11 @@ export class Spaces {
       .when(folded, (el) => el.child(div().flex_none().text_size(TEXT.caption).text_color(t.dim).child(String(ids.length))))
       .child(div().size(6).mx(2).rounded(3).flex_none().bg(connected ? t.ansi2 : t.dim)
         .tooltip(connected ? "Connected" : (machine?.state ?? "asleep").replace(/_/g, " ")))
+      .when(connected, (el) => {
+        const button = newFolderButtonOf({ id: `machine-folder-new-${m ?? "local"}`, machine: m, parent: null });
+        return el.child(IconButton({ id: button.id, icon: button.icon, label: button.label,
+          iconSize: 13, muted: true, onClick: button.onClick }).size(22));
+      })
       .when(connected, (el) => el.child(IconButton({ id: `machine-add-${m ?? "local"}`, icon: "plus", label: `New space on ${m ?? "this computer"}`,
         iconSize: 13, muted: true, onClick: () => this.newSpace(m) }).size(22)));
     // One rule between machines; none above the first.
@@ -1626,18 +1818,6 @@ export class Spaces {
               .items_center()
               // The Agents panel toggle lives in the footer, beside Settings.
               .when(!collapsed, (el) => el.child(this.agentsSwitch(t)))
-              .when(!collapsed, (el) =>
-                el.child(
-                  IconButton({
-                    id: "group-new",
-                    icon: "folder-plus",
-                    label: "New folder",
-                    iconSize: 14,
-                    muted: true,
-                    onClick: () => openNameDialog(null, this.focusedMachine()),
-                  }),
-                ),
-              )
               .child(
                 IconButton({
                   id: "space-new",
