@@ -845,10 +845,15 @@ export class Spaces {
     this.dragging = false;
   }
 
-  // A new space starts at its machine's home, never in the focused terminal's folder:
-  // from a worktree that would open a second space on it, and removing either deletes both.
+  // Start beside the selected space when it belongs to this machine. For another
+  // machine with no selected space, keep that machine's home as the default.
   newSpace(m) {
-    const folder = m ? this.remoteHome[m] : home();
+    const f = focused();
+    const selected = spaces().find((s) => s.id === f?.space && (s.machine ?? null) === (m ?? null))
+      ?? spaces().find((s) => s.active && (s.machine ?? null) === (m ?? null));
+    const folder = selected
+      ? ((f?.space === selected.id && f.cwd) || spaceFolder(selected, panes()))
+      : (m ? this.remoteHome[m] : home());
     run("space.new", { machine: m ?? "", ...(folder ? { folder } : {}) });
   }
 

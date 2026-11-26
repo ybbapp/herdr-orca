@@ -2,6 +2,15 @@ import { View, div, svg, image } from "gpui-kit";
 import { h_flex } from "gpui-base";
 import { spaces, panes, run, openOverlay, theme, window, shared, layout, settings, exec, focused, nextCommand } from "herdr";
 
+function newSpaceArgs() {
+  const f = focused();
+  const s = spaces().find((x) => x.id === f?.space) ?? spaces().find((x) => x.active);
+  const folder = (s && f?.space === s.id && f.cwd)
+    || (s && panes().find((p) => s.tabs.some((tab) => tab.id === p.tab) && p.cwd)?.cwd)
+    || s?.folder;
+  return { machine: s?.machine ?? "", ...(folder ? { folder } : {}) };
+}
+
 function find(node, id) {
   if (node?.id === id) return node;
   for (const child of node?.children ?? []) {
@@ -66,7 +75,8 @@ export default class Tabs extends View {
     cx.spawn(async (cx) => {
       for (;;) {
         const c = await nextCommand();
-        if (c === "close-tab" || c.startsWith("close-tab:")) closeTab(c.slice("close-tab:".length), cx, c === "close-tab");
+        if (c === "new-space") run("space.new", newSpaceArgs());
+        else if (c === "close-tab" || c.startsWith("close-tab:")) closeTab(c.slice("close-tab:".length), cx, c === "close-tab");
         else if (c === "close-pane" || c.startsWith("close-pane:")) closePane(c.slice("close-pane:".length), cx, c === "close-pane");
       }
     });

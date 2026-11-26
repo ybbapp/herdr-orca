@@ -13,10 +13,12 @@ function place(s) {
   return panes().find((p) => tabs.has(p.tab) && p.cwd)?.cwd || s.folder;
 }
 
-// This Mac: its home; another machine: space.new starts in that machine's home by itself.
+// Start beside the currently selected space, using its live working folder.
 const newSpaceArgs = () => {
-  const m = spaces().find((x) => x.id === focusedNow()?.space)?.machine ?? null;
-  return m ? { machine: m } : { machine: "", folder: home() };
+  const f = focusedNow();
+  const s = spaces().find((x) => x.id === f?.space) ?? spaces().find((x) => x.active);
+  const folder = (s && f?.space === s.id && f.cwd) || (s && place(s)) || home();
+  return { machine: s?.machine ?? "", folder };
 };
 
 // A space's checkout: "main" (a repo's own), "linked" (a worktree), or null.

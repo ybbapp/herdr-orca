@@ -93,7 +93,8 @@ Project settings, Excalidraw (cmd-shift-e), Open in VS Code (cmd-g) and context 
   machine and folder in shared `worktree.notes`, so one stays with its worktree when its space is
   closed and reopened.
   Every **+** for a new space (the Spaces header, a machine's header, "New space there", and
-  "New space" in the menu) starts it in that machine's home folder.
+  "New space" in the menu) starts it beside the selected space, in that space's current folder,
+  when it targets that space's machine; otherwise it uses that machine's home folder.
 - **Close & remove worktree** (space menu, or closing a worktree space's last tab): when another
   open space on the same machine is in that checkout, the dialog turns into **Close space**: the
   folder shows Kept, it names the other space, and only this space closes.
@@ -219,10 +220,12 @@ Project settings, Excalidraw (cmd-shift-e), Open in VS Code (cmd-g) and context 
   runs after the target's.
 - Opening a folder when its space becomes active is done in the 250ms data timer, not in
   `render`: `setShared` from a render redraws every mod again.
-- `space.new` without a folder starts where the focused terminal is. From a worktree, that opens a
-  second space on the same worktree, and removing either one deletes the folder under both: always
-  pass the machine and its home (a remote's comes from `printenv HOME` there, cached), and check
-  for other spaces on the checkout before `git worktree remove`.
+- `space.new` without a folder starts where the focused terminal is. That is what the + buttons
+  want (a new space beside the one you are in), but from a worktree it opens a second space on the
+  same worktree, and removing either one deletes the folder under both: pass the selected space's
+  live folder when it is on the target machine, fall back to that machine's home (a remote's comes
+  from `printenv HOME` there, cached) when there is no selected space there, and check for other
+  spaces on the checkout before `git worktree remove`.
 - Never stop a program with ctrl+c: Herdr starts agents through `zsh -lic '"$@"; exec "$0" -li'`,
   and SIGINT makes that wrapper abort and close the pane instead of returning to a prompt.
 - "When Herdr starts" compares Herdr.app's process start time with the last one seen, since the
