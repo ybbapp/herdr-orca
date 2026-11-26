@@ -21,6 +21,7 @@ import {
   home,
   exec,
   focused,
+  appHome,
 } from "herdr";
 import { PRStatusObserver, prPlaceKey, prAppearance } from "../git/pr-status.js";
 import { spaceFolder, checkoutKey, readCheckout } from "../git/checkouts.js";
@@ -32,7 +33,9 @@ import { HOVER_KEY, LIVE_KEY } from "./card.js";
 import { noteOf, openNote } from "./notes.js";
 import { SpaceAgents, inlineAgents, setInlineAgents } from "./space-agents.js";
 import { ORDER_KEY } from "./space-nav.js";
-import { readGroups, groupTint, isFolded, setFold, toggleFold, fileUnder, newGroupWith, openNameDialog, openProjectPicker, openGroupMenu } from "./groups.js";
+import { groupTint, readGroups, groupsOn, isFolded, setFold, toggleFold, fileUnder, newGroupWith, openNameDialog, openProjectPicker, openGroupMenu } from "./groups.js";
+import { machineOfKey } from "./groups.js";
+import { readMachines, reloadMachine, migrateShared, unitMachineOf, changeGroups } from "./folders.js";
 
 const CARD_DELAY_MS = 450;
 const CARD_CLOSE_MS = 250;
@@ -138,8 +141,25 @@ export class Spaces {
     cx.spawn(async () => {
       for (;;) if ((await nextCommand()) === "new-group") openNameDialog(null, this.focusedMachine());
     });
+    // project-settings removing a project asks the list here to drop it from its file too.
+    cx.spawn(async (cx) => {
+      let seen = null;
+      for (;;) {
+        await new Promise((resolve) => cx.timer.after(500, resolve));
+        const req = shared("better-sidebar.forget-project");
+        if (!req || req.nonce === seen) continue;
+        seen = req.nonce;
+        fileUnder(req.key, null, unitMachineOf(req.key));
+        cx.notify();
+      }
+    });
     this.revealed = spaces().find((w) => w.active)?.id ?? null;
     this.refreshMachines(cx);
+    // Folder lists are files on each machine: read each once, and watch each machine's
+    // data folder so a list edited there (or in another Herdr window) shows up here.
+    migrateShared(readGroups(), cx);
+    readMachines(this.allMachines(), cx);
+    this.watchFolders(cx);
     cx.timer.every(15000, (cx) => this.refreshMachines(cx));
     // `git status` walks the whole tree, on another machine a process there:
     // only when its answer could have changed (see `due`).
@@ -156,6 +176,31 @@ export class Spaces {
     });
   }
 
+  // A file's folder on each machine changes when that machine's list is written: local
+  // ones through watchFolder; a remote one is polled (its list changes only on edits).
+  watchFolders(cx) {
+    const data = (m) => (m ? null : `${appHome()}/data`);
+    if (!this.watched) this.watched = new Set();
+    cx.timer.every(5000, (cx) => {
+      for (const m of this.allMachines()) {
+        if (this.watched.has(m)) continue;
+        this.watched.add(m);
+        if (!m) {
+          cx.spawn(async (cx) => {
+            for (;;) {
+              await watchFolder(data(m));
+              reloadMachine(m, cx);
+            }
+          });
+        }
+      }
+    });
+    // Remote homes are not watchable from here; read a remote list again every half minute.
+    cx.timer.every(30000, (cx) => {
+      for (const m of this.allMachines()) if (m) reloadMachine(m, cx);
+    });
+  }
+
   checkNew(cx) {
     const now = Date.now();
     const sp = spaces();
@@ -167,7 +212,7 @@ export class Spaces {
     this.updateColors(sp);
     for (const s of sp) if (!this.shown.has(s.id)) this.born[s.id] ??= now;
     const ps = panes();
-    this.publishParents(sp, ps);
+    this.publishParents(sp, ps, cx);
     this.publishOrder();
     const places = sp.map((s) => {
       const tabs = new Set((s.tabs ?? []).map((tab) => tab.id));
@@ -372,7 +417,7 @@ export class Spaces {
 
   // Tells the agents block, a separate copy, which main space each space belongs
   // to: the repository's open main checkout, else the repository's folder name.
-  publishParents(sp, ps) {
+  publishParents(sp, ps, cx) {
     const known = sp.map((w) => ({ w, g: this.git[checkoutKey(w, ps)] })).filter((r) => r.g);
     const parents = {};
     for (const { w, g } of known) {
@@ -619,21 +664,14 @@ export class Spaces {
     return this.pressed == null ? undefined : (spaces()[this.pressed]?.machine ?? null);
   }
 
-  // Machines holding a folder's open units.
-  groupMachines(id) {
-    const { projects } = readGroups();
-    const at = this.unitMachine ?? {};
-    return [...new Set(Object.keys(projects).filter((k) => projects[k] === id && k in at).map((k) => at[k]))];
+  // Every machine this window shows, this computer first.
+  allMachines() {
+    return [...new Set([null, ...spaces().map((s) => s.machine ?? null), ...this.machines.map((m) => m.name)])];
   }
 
-  // Folders under machine m: those holding its units, and an empty one under the machine it was made on.
+  // Folders under machine m: exactly that machine's own list.
   shownGroups(m) {
-    const { groups, projects } = readGroups();
-    const at = this.unitMachine ?? {};
-    return groups.filter((g) => {
-      const keys = Object.keys(projects).filter((k) => projects[k] === g.id && k in at);
-      return keys.some((k) => at[k] === m) || (!keys.length && (g.home ?? null) === m);
-    });
+    return groupsOn(readGroups(), m);
   }
 
   // A machine's rows under its folders, in folder order; Unfiled follows. While one of its
@@ -675,7 +713,8 @@ export class Spaces {
   groupHeader(group, m, ids, folded, shown, t) {
     const tag = `${group.id}@${m ?? "local"}`;
     const target = this.isTarget({ group: group.id, m });
-    const others = this.groupMachines(group.id).filter((x) => x !== m).map((x) => x ?? "This computer");
+    // A folder lives on exactly one machine's list, shown only under that machine.
+    const others = [];
     const summary = folded && inlineAgents() ? this.agents.folderSummary(ids, t) : null;
     return h_flex()
       .id(`group-${tag}`)
@@ -700,7 +739,7 @@ export class Spaces {
       .child(Icon(`chevron-${folded ? "right" : "down"}`, 12).text_color(t.dim))
       .child(Icon("folder", 15).text_color((group.color && t[group.color]) || t.muted))
       .child(div().min_w(0).truncate().font_semibold().text_color(t.foreground)
-        .tooltip(others.length ? `${group.name} · also on ${others.join(", ")}` : group.name).child(group.name))
+        .tooltip(others.length ? `${group.name} · from ${others.join(", ")}` : group.name).child(group.name))
       .child(div().flex_1())
       .when(Boolean(summary), (el) => el.child(summary))
       .child(div().flex_none().text_size(TEXT.caption).text_color(t.dim).child(String(ids.length)))
@@ -830,9 +869,11 @@ export class Spaces {
   dropOn(target, cx) {
     if (this.pressed == null || !this.isTarget(target)) return;
     const key = this.unitKey?.[spaces()[this.pressed]?.id];
-    if (key && target.group) fileUnder(key, target.group);
-    else if (key && target.unfiled) fileUnder(key, null);
-    else if (key && target.fresh) openNameDialog(newGroupWith(key, target.m), target.m);
+    // The folder stays on the machine it was made on: filing writes that machine's file.
+    const m = target.group ? (readGroups().groups.find((g) => g.id === target.group)?.home ?? null) : (target.m ?? null);
+    if (key && target.group) fileUnder(key, target.group, m);
+    else if (key && target.unfiled) fileUnder(key, null, m);
+    else if (key && target.fresh) openNameDialog(newGroupWith(key, target.m ?? null, "New folder", m), target.m ?? null);
     this.endDrag();
     cx.notify();
   }
@@ -1374,8 +1415,13 @@ export class Spaces {
           const there = this.unitKey?.[w.id];
           if (key && there && key !== there) {
             const { groups, projects } = readGroups();
-            const group = groups.some((g) => g.id === projects[there]) ? projects[there] : null;
-            if ((projects[key] ?? null) !== group) fileUnder(key, group);
+            const target = groups.find((g) => g.id === projects[there]);
+            const group = target ? target.id : null;
+            if ((projects[key] ?? null) !== group) {
+              // Filing into a row's folder writes that folder's machine, not the space's.
+              const m = target ? (target.home ?? null) : (source.machine ?? null);
+              fileUnder(key, group, m);
+            }
           }
         } else if (from === i && !this.dragging) run("space.select", { id: w.id });
         this.endDrag();

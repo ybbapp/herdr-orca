@@ -1,23 +1,30 @@
 // Your folders: named sections in the spaces list holding the projects and spaces you file there.
-// Stored in shared state; the popups here (props.view "groups") name, color, fill and delete them.
+// Each machine keeps its own list in ~/.config/herdr-app/data/folders.json (views/folders.js);
+// the popups here (props.view "groups") name, color, fill and delete them.
 import { div } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input } from "gpui-base";
-import { props, theme, shared, setShared, closeOverlay, openOverlay, spaces, notify } from "herdr";
+import { props, theme, closeOverlay, openOverlay, spaces, notify } from "herdr";
 import { TEXT, SIZE, RADIUS, Icon } from "./ui.js";
-
-const KEY = "better-sidebar.groups";
+import {
+  changeGroups,
+  deleteGroup,
+  fileUnder,
+  foldOthers,
+  groupsOn,
+  isFolded,
+  newGroupWith,
+  readGroups,
+  setFold,
+  toggleFold,
+  unitMachineOf,
+  GROUP_COLORS,
+  groupTint,
+} from "./folders.js";
 
 // { groups: [{ id, name, color, home }], projects: { <unit key>: <group id> }, folds: { "<machine>|<id>": bool } }
 // A unit key is a repo's `[machine, git common dir]`, or `space:<id>` for a space outside any repo.
-export function readGroups() {
-  const v = shared(KEY);
-  return { groups: v?.groups ?? [], projects: v?.projects ?? {}, folds: v?.folds ?? {} };
-}
-
-export function writeGroups(change) {
-  const next = change(JSON.parse(JSON.stringify(readGroups())));
-  setShared(KEY, next);
-}
+export { deleteGroup, fileUnder, foldOthers, groupsOn, isFolded, newGroupWith, readGroups, setFold, toggleFold, unitMachineOf };
+export { GROUP_COLORS, groupTint };
 
 // The machine a unit lives on: null for this computer.
 export function machineOfKey(key) {
@@ -27,63 +34,6 @@ export function machineOfKey(key) {
   } catch {
     return null;
   }
-}
-
-// Folding is per machine: the same folder can be open under one and folded under another.
-const foldKey = (id, m) => `${m ?? ""}|${id}`;
-export const isFolded = (s, id, m) => s.folds[foldKey(id, m)] ?? s.groups.find((g) => g.id === id)?.folded ?? false;
-
-export function setFold(id, m, folded) {
-  writeGroups((s) => {
-    s.folds[foldKey(id, m)] = folded;
-    return s;
-  });
-}
-
-export const toggleFold = (id, m) => setFold(id, m, !isFolded(readGroups(), id, m));
-
-export function foldOthers(id, m, shown) {
-  writeGroups((s) => {
-    for (const g of shown) s.folds[foldKey(g, m)] = g !== id;
-    return s;
-  });
-}
-
-// Files a unit under a folder, or takes it out with null.
-export function fileUnder(key, group) {
-  writeGroups((s) => {
-    if (group) s.projects[key] = group;
-    else delete s.projects[key];
-    return s;
-  });
-}
-
-// A new folder made on machine `home`, holding `key` when given; returns its id.
-export function newGroupWith(key, home, name = "New folder") {
-  const id = `g${Date.now().toString(36)}`;
-  writeGroups((s) => {
-    const used = new Set(s.groups.map((g) => g.color));
-    const color = GROUP_COLORS.find((c) => !used.has(c)) ?? null;
-    s.groups.push({ id, name, color, home: home ?? null });
-    if (key) s.projects[key] = id;
-    s.folds[foldKey(id, home)] = false;
-    return s;
-  });
-  return id;
-}
-
-export function deleteGroup(id) {
-  const s = readGroups();
-  const group = s.groups.find((g) => g.id === id);
-  const keys = Object.keys(s.projects).filter((k) => s.projects[k] === id);
-  writeGroups((st) => {
-    st.groups = st.groups.filter((g) => g.id !== id);
-    for (const k of keys) delete st.projects[k];
-    for (const f of Object.keys(st.folds)) if (f.endsWith(`|${id}`)) delete st.folds[f];
-    return st;
-  });
-  if (group && keys.length)
-    notify({ title: `Deleted folder “${group.name}”`, body: `${keys.length} project${keys.length === 1 ? "" : "s"} moved to Unfiled`, timeout: 5000 });
 }
 
 const popup = (mode, extra, height = 220) =>
@@ -101,15 +51,6 @@ export const openGroupMenu = (group, projects, machine = null, shown = []) =>
 // "Move to folder" for one unit; my-menu opens it from a space's menu too.
 export const openMoveMenu = (key, name, machine = null) =>
   popup("move", { key, name, machine }, Math.min(460, 112 + (readGroups().groups.length + 1) * SIZE.menu));
-
-// Folder backgrounds: theme color names, so they follow light and dark themes.
-export const GROUP_COLORS = ["ansi4", "ansi6", "ansi2", "ansi3", "ansi1", "ansi5"];
-
-// The theme color as a soft tint, or null for no background.
-export function groupTint(t, color) {
-  const hex = color && t[color];
-  return typeof hex === "string" && /^#[0-9a-f]{6}$/i.test(hex) ? `${hex}24` : null;
-}
 
 export class Groups {
   init(_props, cx) {
@@ -132,12 +73,13 @@ export class Groups {
     const name = this.input.value().trim();
     const { group, home } = props();
     if (name) {
-      writeGroups((s) => {
+      const before = readGroups();
+      const found = before.groups.find((x) => x.id === group);
+      changeGroups((s) => {
         const g = s.groups.find((x) => x.id === group);
         if (g) g.name = name;
         else s.groups.push({ id: `g${Date.now().toString(36)}`, name, color: null, home: home ?? null });
-        return s;
-      });
+      }, [found ? (found.home ?? null) : (home ?? null)]);
     }
     this.close();
   }
@@ -197,7 +139,7 @@ export class Groups {
         return h_flex().id(`group-project-${i}`).h(SIZE.menu).flex_none().px(8).gap(9).items_center()
           .rounded(RADIUS.row).cursor_pointer().text_size(TEXT.menu).hover((st) => st.bg(t.hover))
           .on_click((_e, cx) => {
-            fileUnder(pr.key, mine ? null : group);
+            fileUnder(pr.key, mine ? null : group, machineOfKey(pr.key));
             cx.notify();
           })
           .child(div().w(14).flex_none().child(mine ? Icon("check", 14) : div()))
@@ -215,12 +157,12 @@ export class Groups {
     const here = (id) => Object.keys(s.projects).some((k) => s.projects[k] === id && k !== key && machineOfKey(k) === (machine ?? null));
     return v_flex().w_full().p(5).gap(1).bg(t.popover).text_color(t.foreground)
       .child(div().px(8).pt(6).pb(3).text_size(TEXT.caption).font_medium().text_color(t.dim).truncate().child(`Move ${name ?? "space"} to`))
-      .children(s.groups.map((g) => this.item(`move-${g.id}`, null, g.name, () => fileUnder(key, g.id), {
+      .children(groupsOn(s, machine ?? null).map((g) => this.item(`move-${g.id}`, null, g.name, () => fileUnder(key, g.id, machine ?? null), {
         dot: (g.color && t[g.color]) || t.dim, check: owner === g.id, note: owner !== g.id && !here(g.id) ? "new here" : null })))
-      .child(this.item("move-new", "folder-plus", "New folder with it", () => openNameDialog(newGroupWith(key, machine), machine)))
+      .child(this.item("move-new", "folder-plus", "New folder with it", () => openNameDialog(newGroupWith(key, machine ?? null, "New folder", machine ?? null), machine ?? null)))
       .when(Boolean(owner), (el) => el
         .child(div().h(1).mx(4).my(2).bg(t.border))
-        .child(this.item("move-out", "pin-off", "Take out of folder", () => fileUnder(key, null))));
+        .child(this.item("move-out", "pin-off", "Take out of folder", () => fileUnder(key, null, machine ?? null))));
   }
 
   menuView() {
@@ -228,11 +170,11 @@ export class Groups {
     const { group, projects, machine, shown } = props();
     const s = readGroups();
     const current = s.groups.find((g) => g.id === group)?.color ?? null;
-    const setColor = (color) => writeGroups((st) => {
+    const folder = s.groups.find((x) => x.id === group);
+    const setColor = (color) => changeGroups((st) => {
       const g = st.groups.find((x) => x.id === group);
       if (g) g.color = color;
-      return st;
-    });
+    }, [folder?.home ?? null]);
     const swatch = (color) => div().id(`group-color-${color ?? "none"}`).size(20).flex_none().rounded(10).cursor_pointer()
       .border_2().border_color(current === color ? t.foreground : "#00000000")
       .when(Boolean(color), (el) => el.bg(t[color]))
@@ -245,9 +187,9 @@ export class Groups {
       .child(h_flex().h(SIZE.menu + 6).flex_none().px(8).gap(7).items_center()
         .children([null, ...GROUP_COLORS].map(swatch)))
       .child(div().h(1).mx(4).my(2).bg(t.border))
-      .child(this.item("group-rename", "settings", "Rename…", () => openNameDialog(group)))
+      .child(this.item("group-rename", "settings", "Rename…", () => openNameDialog(group, folder?.home ?? null)))
       .child(this.item("group-add", "plus", "Add projects…", () => openProjectPicker(group, projects)))
-      .child(this.item("group-fold-others", "chevron-right", "Fold the others", () => foldOthers(group, machine, shown ?? [])))
+      .child(this.item("group-fold-others", "chevron-right", "Fold the others", () => foldOthers(group, machine ?? null, shown ?? [])))
       .child(div().h(1).mx(4).my(2).bg(t.border))
       .child(this.item("group-delete", "folder", "Delete folder", () => deleteGroup(group), { danger: true }))
       .when(on > 1, (el) => el.child(div().px(8).pt(4).pb(3).text_size(TEXT.caption).text_color(t.dim)

@@ -134,7 +134,7 @@ export default class Menu extends View {
     else if (it[1] === "move-folder") {
       const s = spaces().find((x) => x.id === it[2].space);
       const key = shared("better-sidebar.space-parents")?.[it[2].space]?.key ?? `space:${it[2].space}`;
-      const count = (shared("better-sidebar.groups")?.groups ?? []).length;
+      const count = (shared("better-sidebar.groups")?.groups ?? []).filter((g) => (g.home ?? null) === (s?.machine ?? null)).length;
       openOverlay({ mod: "better-sidebar", kind: "popup", width: 260, height: Math.min(460, 112 + (count + 1) * 31),
         props: { view: "groups", mode: "move", key, name: s?.name, machine: s?.machine ?? null } });
     }
