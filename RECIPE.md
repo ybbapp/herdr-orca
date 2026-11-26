@@ -72,9 +72,9 @@ Project settings, Excalidraw (cmd-shift-e), Open in VS Code (cmd-g) and context 
   and joins that folder), onto the dashed "Drop here to take it out of its folder" or "Drop to make
   a new folder" targets that appear below the folders while dragging, or use the space menu's
   **Move to folder…** (every folder, "new here" on ones this machine doesn't have yet, New folder
-  with it, Take out of folder). Folders are shared by every machine (one name, color and order)
-  but show under a machine only when they hold its spaces; an empty one shows under the machine it
-  was made on. Folding is per machine. A folded folder or machine shows "N needs you" and "N
+  with it, Take out of folder). A folder belongs to the machine it was made on (one name, color and
+  order there) and shows only under that machine, even when empty. Folding is per machine. A
+  folded folder or machine shows "N needs you" and "N
   working". A drag never leaves its machine: over another machine a red dashed note says it can
   only be filed under its own. Double-click a folder to rename it; its **⋯** menu has colors,
   Rename, Add projects, Fold the others and Delete folder (its spaces go back to the list). Going
@@ -87,6 +87,16 @@ Project settings, Excalidraw (cmd-shift-e), Open in VS Code (cmd-g) and context 
   menu) and **+** (Create worktree for that repo). Hovering any row ~450ms opens the **hover card**:
   Note, Pull request, Issue and Live ports sections; a row opens the viewer, icons copy the link or open
   GitHub, a port opens in the browser; it closes 250ms after the pointer leaves row and card.
+- **Folder files**: a folder belongs to the machine where it was made. Each machine keeps its own
+  `~/.config/herdr-app/data/folders.json` in its Herdr home: that machine's folders (one name,
+  color and order each), the projects filed in them and their folds. This window reads every
+  machine's file and shows each folder only under its machine. Renaming, coloring, filing and folding
+  write only the file of the machine it belongs to. A machine that is offline keeps its last known
+  rows: when its read fails, the window leaves what it already shows and tries again on the next
+  edit or timed read. Folds are per machine, so the same folder can be open here and folded there.
+  To inspect the file, run `cat ~/.config/herdr-app/data/folders.json`; on a remote machine run
+  `hc exec --on vps 'cat ~/.config/herdr-app/data/folders.json'`. A missing file means that machine
+  has no folders yet.
 - **Notes** (like Orca's worktree comments): the space menu's **Note…** opens one free-text note for
   that checkout (⌘↩ saves; saving it empty removes it). A row with a note shows a note icon beside its
   branch (the text on hover, a click edits it), and the hover card shows it first. Notes go by

@@ -6,13 +6,15 @@ This mod is Better Sidebar 3.0.0 from [munza/herdr-mods](https://github.com/munz
 Modified files:
 
 - `main.js`: registers the `card` and `groups` views.
+- `views/folders.js`: each machine keeps its own `data/folders.json` in its Herdr home; the window
+  reads them and shows each folder under its machine, and an edit writes only that machine's file.
 - `views/spaces.js`: issue badges beside PR badges, both opening the issues mod's viewer;
   a live-ports plug icon on the branch line; the hover card; repo-row hover buttons
   (fold worktrees, menu, new worktree); one section per machine (bold bar, green dot while connected, a
   rule between machines); folders (`views/groups.js`): any space or repo can be filed, by dragging
   it onto a folder header, beside a row in another folder, onto the take-out or new-folder targets
-  shown while dragging, or from the space menu's "Move to folder…"; folders are shared by every
-  machine but show under a machine only when they hold its spaces, fold per machine, sum their
+  shown while dragging, or from the space menu's "Move to folder…"; folders live on the machine
+  they were made on and show only there, fold per machine, sum their
   agents when folded, and a drag never leaves its machine; going to a space opens its machine,
   folder and repo; the space menu is `my-menu`;
   agents and their sub-agent trees drawn under each space (header "Agents" switch, which
