@@ -61,7 +61,7 @@ const childGroupsOf = (s, m, parentId) => {
       /* Fall back below while the sibling helper is unavailable. */
     }
   }
-  const grounded = s.groups.filter((g) => (g.home ?? null) === (m ?? null));
+  const grounded = (Array.isArray(s?.groups) ? s.groups : []).filter((g) => g && (g.home ?? null) === (m ?? null));
   const byId = new Map(grounded.map((g) => [g.id, g]));
   // A parent that is missing or part of a cycle puts the folder back at top level.
   const place = (g) => {
@@ -651,6 +651,7 @@ export class Spaces {
   // The rows, under a header per machine once one isn't this computer.
   // A drawn row's spaces: itself, and a folded repo's worktrees.
   rowIds(r) {
+    if (!r?.w?.id) return [];
     return [r.w.id, ...(r.g && !r.tree && this.reposFolded.has(r.g.repo) ? (this.worktreeIds[r.g.repo] ?? []) : [])];
   }
 
@@ -742,7 +743,7 @@ export class Spaces {
 
   // A space's folder unit: its repo (worktrees go with their repo), or the space itself.
   keyOf(r) {
-    return r.g?.repo ?? `space:${r.w.id}`;
+    return r?.g?.repo ?? `space:${r?.w?.id}`;
   }
 
   focusedMachine() {
@@ -797,16 +798,17 @@ export class Spaces {
   }
 
   // A folder's spaces plus every space in its subfolders: what a folded header covers.
-  folderIds(group, m, s, seenOutside = new Set()) {
+  folderIds(folderOrId, m, s, seenOutside = new Set()) {
     const ids = [];
     const seen = new Set(seenOutside);
-    const pending = [group];
+    // Callers pass either a folder or its id; accept both.
+    const pending = [typeof folderOrId === "string" ? folderOrId : folderOrId?.id];
     while (pending.length) {
-      const folder = pending.pop();
-      if (seen.has(folder.id)) continue;
-      seen.add(folder.id);
-      for (const r of this.drawn ?? []) if (s.projects[this.keyOf(r)] === folder.id) ids.push(...this.rowIds(r));
-      pending.push(...childGroupsOf(s, m, folder.id));
+      const id = pending.pop();
+      if (!id || seen.has(id)) continue;
+      seen.add(id);
+      for (const r of this.drawn ?? []) if (s.projects[this.keyOf(r)] === id) ids.push(...this.rowIds(r));
+      pending.push(...childGroupsOf(s, m, id).map((g) => g.id));
     }
     return ids;
   }
@@ -860,7 +862,7 @@ export class Spaces {
           if (ancestorsFolded(child) || isFolded(s, child.id, m)) continue;
           following.push({
             key: `ghead-${childTag}`,
-            ids: this.folderIds(child, m, s, new Set([group.id])),
+            ids: this.folderIds(child.id, m, s, new Set([group.id])),
           });
           following.push(...units.filter((u) => s.projects[u.key] === child.id).flatMap((u) => u.rows)
             .map((r) => ({ key: `grow-${r.w.id}`, ids: this.rowIds(r) })));

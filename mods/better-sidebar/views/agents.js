@@ -39,7 +39,9 @@ function toggleSidebar() {
 const clean = (s) => (s ?? "").replace(/^[^\p{L}\p{N}]+/u, "").trim();
 
 export function lead(tab, all = panes()) {
-  const mine = all.filter((p) => p.tab === tab.id && p.terminal);
+  // A tab can be gone (or not known yet) while a space's agents still list it.
+  if (!tab) return undefined;
+  const mine = (Array.isArray(all) ? all : []).filter((p) => p.tab === tab.id && p.terminal);
   return mine.find((p) => p.program?.agent) ?? mine.find((p) => p.focused) ?? mine[0];
 }
 
@@ -122,7 +124,7 @@ export function icon(p, size, color) {
 
 // What a row calls an agent: its tab's title, or failing that its own.
 export function agentLabel() {
-  const tabs = spaces().flatMap((s) => s.tabs);
+  const tabs = spaces().flatMap((s) => s.tabs ?? []);
   return (a) => {
     const tab = tabs.find((candidate) => candidate.id === a.tab);
     return tab ? title(tab, lead(tab)) : a.title || a.program?.name || "";

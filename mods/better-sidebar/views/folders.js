@@ -58,10 +58,15 @@ function machines() {
 export function readGroups() {
   const merged = empty();
   for (const m of machines()) {
+    // One malformed entry must never break the whole list's render.
     const v = data.get(m);
-    merged.groups.push(...v.groups);
-    Object.assign(merged.projects, v.projects);
-    Object.assign(merged.folds, v.folds);
+    if (!isObject(v)) {
+      data.set(m, empty());
+      continue;
+    }
+    if (Array.isArray(v.groups)) merged.groups.push(...v.groups.filter((g) => isObject(g) && typeof g.id === "string"));
+    if (isObject(v.projects)) Object.assign(merged.projects, v.projects);
+    if (isObject(v.folds)) Object.assign(merged.folds, v.folds);
   }
   return merged;
 }
@@ -427,7 +432,8 @@ function drainPending(m) {
 }
 
 // Folders belonging to one machine.
-export const groupsOn = (s, m) => s.groups.filter((g) => (g.home ?? null) === machine(m));
+export const groupsOn = (s, m) =>
+  (Array.isArray(s?.groups) ? s.groups : []).filter((g) => isObject(g) && (g.home ?? null) === machine(m));
 
 // Where a group actually hangs: its parent and depth among `byId` on its own machine. A parent
 // that is missing there, or a walk that revisits a group, puts it back at top level.

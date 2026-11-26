@@ -29,7 +29,7 @@ export function readAgents() {
 
 // Live sub-agents of `addr`, depth first, each with the tree lines in front of it.
 export function subTree(all, addr, lead = []) {
-  const kids = all.filter((k) => k.parent === addr && k.state === "live");
+  const kids = (Array.isArray(all) ? all : []).filter((k) => k.parent === addr && k.state === "live");
   return kids.flatMap((k, i) => {
     const last = i === kids.length - 1;
     return [{ t: k, lines: [...lead, last ? "└" : "├"] }, ...subTree(all, k.address, [...lead, last ? "" : "│"])];
@@ -40,6 +40,8 @@ export function subTree(all, addr, lead = []) {
 export function tally(view, spaceIds) {
   let count = 0, subs = 0, blocked = 0, working = 0;
   const statuses = [];
+  // Called from a folder header before the first refresh, or with an older view shape: count nothing.
+  if (!view?.bySpace) return { count, subs, blocked, working, top: urgent(statuses) };
   for (const id of spaceIds)
     for (const a of view.bySpace.get(id) ?? []) {
       count++;
@@ -66,7 +68,13 @@ export class SpaceAgents {
 
   load(key, fallback) {
     try {
-      return JSON.parse(localStorage.getItem(key) ?? "null") ?? fallback;
+      const raw = JSON.parse(localStorage.getItem(key) ?? "null");
+      if (raw == null) return fallback;
+      // Stored UI state from an older shape must not reach the renderer.
+      const wantArray = Array.isArray(fallback);
+      if (wantArray !== Array.isArray(raw)) return fallback;
+      if (!wantArray && (typeof raw !== "object" || raw === null)) return fallback;
+      return raw;
     } catch {
       return fallback;
     }
@@ -75,10 +83,12 @@ export class SpaceAgents {
   // Read once per render; done and idle count as one state for the elapsed time.
   refresh() {
     this.view = readAgents();
+    if (!this.changed || typeof this.changed !== "object" || Array.isArray(this.changed)) this.changed = {};
     this.shown = focused()?.agent;
     this.label = agentLabel();
     const now = (this.now = Date.now());
-    const tabs = new Map(spaces().flatMap((sp) => sp.tabs).map((tab) => [tab.id, tab]));
+    // A space whose layout is still arriving can have no tabs yet: read it as empty.
+    const tabs = new Map(spaces().flatMap((sp) => sp.tabs ?? []).map((tab) => [tab.id, tab]));
     let dirty = false;
     for (const a of this.view.listed) {
       const s = a.status === "done" ? "idle" : a.status;
