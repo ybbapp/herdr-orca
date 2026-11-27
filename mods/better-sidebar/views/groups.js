@@ -5,7 +5,6 @@ import { div } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input } from "gpui-base";
 import { props, theme, closeOverlay, openOverlay } from "herdr";
 import { TEXT, SIZE, RADIUS, Icon } from "./ui.js";
-import { Spaces } from "./spaces.js";
 import {
   changeGroups,
   childrenOf,
@@ -250,8 +249,7 @@ export const folderDropMark = (id) => {
 };
 
 // Add folder dragging to a header drawn by spaces.js. Top zone: reorder among siblings;
-// body: drop inside this folder. Calls are no-ops until spaces.js opts in by importing this
-// function; the drop rules themselves stay here.
+// body: drop inside this folder. spaces.js calls this directly on each header it builds.
 export function decorateFolderHeader(header, group, m, t, cx) {
   if (!header || typeof header.on_mouse_down !== "function") return header;
   const mark = folderDropMark(group.id);
@@ -265,25 +263,6 @@ export function decorateFolderHeader(header, group, m, t, cx) {
     .on_window_mouse_move((e, cx) => folderHeaderMove(group.id, e, cx))
     .on_window_mouse_up("left", (_e, cx) => folderHeaderUp(group.id, cx));
 }
-
-// Temporary bridge while only views/groups.js may change. Called when the sidebar's Spaces
-// class is made; a direct decorateFolderHeader(header, group, m, t) in its groupHeader
-// replaces this one-liner without changing any rule above.
-export function installFolderDrag(Spaces, cx) {
-  if (typeof Spaces !== "function" || !Spaces.prototype || Spaces.prototype.__folderDrag) return;
-  if (typeof Spaces.prototype.groupHeader !== "function") return;
-  const original = Spaces.prototype.groupHeader;
-  Spaces.prototype.groupHeader = function (group, m, ids, folded, t) {
-    return decorateFolderHeader(original.call(this, group, m, ids, folded, t), group, m, t);
-  };
-  Spaces.prototype.__folderDrag = true;
-  cx?.notify?.();
-}
-
-// Temporary module bridge: spaces.js imports this file already. A microtask waits until
-// Spaces itself has been declared, then the one wrapper above makes folder headers draggable.
-// Remove this line once spaces.js calls decorateFolderHeader(header, group, m, t) directly.
-Promise.resolve().then(() => installFolderDrag(Spaces));
 
 export class Groups {
   init(_props, cx) {

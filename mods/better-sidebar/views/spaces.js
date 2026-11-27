@@ -33,7 +33,7 @@ import { HOVER_KEY, LIVE_KEY } from "./card.js";
 import { noteOf, openNote } from "./notes.js";
 import { SpaceAgents, inlineAgents, setInlineAgents } from "./space-agents.js";
 import { ORDER_KEY } from "./space-nav.js";
-import { groupTint, readGroups, groupsOn, isFolded, setFold, toggleFold, fileUnder, newGroupWith, openNameDialog, openProjectPicker, openGroupMenu } from "./groups.js";
+import { groupTint, readGroups, groupsOn, isFolded, setFold, toggleFold, fileUnder, newGroupWith, openNameDialog, openProjectPicker, openGroupMenu, decorateFolderHeader } from "./groups.js";
 import { readMachines, refreshMachine, reloadMachine, migrateShared, unitMachineOf, dueRetries, retryWrite } from "./folders.js";
 import * as folderData from "./folders.js";
 import * as groupUi from "./groups.js";
@@ -155,6 +155,9 @@ export class Spaces {
     this.born = {};
     this.pressed = null;
     this.over = null;
+    this.target = null;
+    this.refused = false;
+    this.dragging = false;
     this.hoverFolder = null;
     this.machines = [];
     this.iconAt = {}; // repo key -> last icon lookup
@@ -693,9 +696,10 @@ export class Spaces {
       const folded = this.folded.has(m);
       const ids = mine.flatMap((r) => this.rowIds(r));
       const head = this.own(this.machineHeader(m, t, collapsed, ids), folded ? ids : []);
-      const hint = this.dragging && this.blocked === m && !collapsed ? [this.own(this.blockedHint(m, t), [])] : [];
-      if (folded) return [head, ...hint];
-      if (mine.length) return [head, ...hint, ...drawAll(mine, m)];
+      // A drop refused here is a note over the list, not a row in it: the list's heights
+      // stay those of the non-dragging layout, so nothing below shifts while you drag.
+      if (folded) return [head];
+      if (mine.length) return [head, ...drawAll(mine, m)];
       const placeholder = this.machineLoading(m)
         ? this.loadingRow(m, t, collapsed)
         : this.newSpaceRow(m, t, collapsed);
@@ -827,7 +831,6 @@ export class Spaces {
       if (r.tree && units.length) units[units.length - 1].rows.push(r);
       else units.push({ key: this.keyOf(r), rows: [r] });
     }
-    const dragging = this.dragging && this.dragMachine() === m;
     const out = [];
     const ancestorsFolded = (group) => {
       const seen = new Set([group.id]);
@@ -851,7 +854,11 @@ export class Spaces {
       const children = childGroupsOf(s, m, group.id);
       const mine = units.filter((u) => s.projects[u.key] === group.id).flatMap((u) => u.rows);
       const rows = folded ? [] : mine.map((r) => ({ key: `grow-${r.w.id}`, ids: this.rowIds(r) }));
-      const inner = [this.sized(this.groupHeader(group, m, ids, folded, t), `ghead-${tag}`)];
+      // Dragging (reorder among siblings, drop into a folder) is applied here, on the header
+      // this list just built. It used to be patched onto Spaces.prototype from groups.js,
+      // which only worked by import order.
+      const header = decorateFolderHeader(this.groupHeader(group, m, ids, folded, t), group, m, t);
+      const inner = [this.sized(header, `ghead-${tag}`)];
       const following = [];
       if (!folded) {
         if (mine.length) {
@@ -877,11 +884,10 @@ export class Spaces {
         .when(Boolean(tint), (el) => el.bg(tint).pb(folded ? 0 : 4))
         .children(inner), ids, sub));
     }
+    // Loose spaces sit beside the folders. Where a dragged unit can land is drawn over the
+    // list (see dragZones), so the list itself is the same height whether or not you drag.
     const rest = units.filter((u) => !shown.some((g) => g.id === s.projects[u.key])).flatMap((u) => u.rows);
-    // Loose spaces sit beside the folders; only a drag shows where to take one out.
-    if (shown.length && dragging) out.push(this.own(this.unfiledRow(m, t), []));
     out.push(...rest.map(draw));
-    if (dragging) out.push(this.own(this.newFolderZone(m, t), []));
     return out;
   }
 
@@ -957,70 +963,67 @@ export class Spaces {
       .child(this.dragging ? "Drop it here" : "Empty · drag a space here");
   }
 
-  unfiledRow(m, t) {
-    const target = this.isTarget({ unfiled: true, m });
+  // While a space is dragged: where it can land, drawn over the bottom of the list. It is
+  // absolutely positioned, so the rows keep the height and scroll position they had before
+  // the drag started; nothing below the pointer slides around under it.
+  dragZones(t) {
+    const m = this.dragMachine() ?? null;
+    const allowed = !this.refused;
+    const pill = (id, icon, label, target) => {
+      const on = allowed && this.isTarget(target);
+      return h_flex()
+        .id(id)
+        .h(26)
+        .flex_1()
+        .min_w(0)
+        .gap(6)
+        .px(9)
+        .items_center()
+        .rounded(7)
+        .border_1()
+        .border_dashed()
+        .border_color(on ? t.accent : t.input)
+        .when(on, (el) => el.bg(t.accent + "1f"))
+        .text_size(TEXT.small)
+        .text_color(on ? t.foreground : t.muted)
+        .when(allowed, (el) =>
+          el
+            .on_mouse_move((_e, cx) => this.dragOver(target, m, cx))
+            .on_mouse_up("left", (_e, cx) => this.dropOn(target, cx)),
+        )
+        .child(Icon(icon, 12))
+        .child(div().flex_1().min_w(0).truncate().child(label));
+    };
+    const inFolders = this.shownGroups(m).length > 0;
     return h_flex()
-      .id(`unfiled-${m ?? "local"}`)
-      .h(30)
-      .mt(8)
-      .mb(2)
-      .px(10)
-      .flex_none()
-      .items_center()
-      .rounded(8)
-      .text_size(TEXT.small)
-      .border_1()
-      .border_dashed()
-      .border_color(target ? t.accent : t.input)
-      .text_color(target ? t.foreground : t.muted)
-      .when(target, (el) => el.bg(t.accent + "1f"))
-      .on_mouse_move((_e, cx) => this.dragOver({ unfiled: true, m }, m, cx))
-      .on_mouse_up("left", (_e, cx) => this.dropOn({ unfiled: true, m }, cx))
-      .child(div().flex_1().child("Drop here to take it out of its folder"));
-  }
-
-  newFolderZone(m, t) {
-    const target = this.isTarget({ fresh: true, m });
-    return h_flex()
-      .id(`new-folder-${m ?? "local"}`)
-      .h(38)
-      .mt(10)
-      .flex_none()
-      .gap(8)
-      .items_center()
-      .justify_center()
-      .rounded(8)
-      .border_1()
-      .border_dashed()
-      .border_color(target ? t.accent : t.input)
-      .when(target, (el) => el.bg(t.accent + "1f"))
-      .text_size(TEXT.small)
-      .text_color(target ? t.foreground : t.muted)
-      .on_mouse_move((_e, cx) => this.dragOver({ fresh: true, m }, m, cx))
-      .on_mouse_up("left", (_e, cx) => this.dropOn({ fresh: true, m }, cx))
-      .child(Icon("folder-plus", 14))
-      .child("Drop to make a new folder");
-  }
-
-  // Shown under a machine while a space from another machine is dragged over it.
-  blockedHint(m, t) {
-    const from = this.dragMachine() ?? "This computer";
-    const name = spaces()[this.pressed]?.name ?? "This space";
-    return div()
-      .id(`blocked-${m ?? "local"}`)
-      .flex_none()
-      .mx(4)
-      .my(3)
-      .px(10)
-      .py(6)
-      .rounded(7)
-      .border_1()
-      .border_dashed()
-      .border_color(t.ansi1 + "88")
-      .bg(t.ansi1 + "1a")
-      .text_size(TEXT.caption)
-      .text_color(t.ansi1)
-      .child(`${name} lives on ${from}. It can only be filed under ${from}.`);
+      .id("drag-zones")
+      .absolute()
+      .left(8)
+      .right(14)
+      .bottom(8)
+      .gap(6)
+      .when(!allowed, (el) =>
+        el.child(
+          div()
+            .id("drag-refused")
+            .h(26)
+            .flex_1()
+            .px(9)
+            .flex()
+            .items_center()
+            .rounded(7)
+            .border_1()
+            .border_color(t.ansi1 + "66")
+            .bg(t.ansi1 + "14")
+            .text_size(TEXT.small)
+            .text_color(t.ansi1)
+            .child("Can't file it under another machine"),
+        ),
+      )
+      .when(allowed && inFolders, (el) =>
+        el.child(pill("drag-unfile", "pin-off", "Take out of folder", { unfiled: true, m })),
+      )
+      .when(allowed, (el) => el.child(pill("drag-new-folder", "folder-plus", "New folder", { fresh: true, m })));
   }
 
   isTarget(target) {
@@ -1033,10 +1036,9 @@ export class Spaces {
     if (this.pressed == null) return;
     const ok = this.dragMachine() === m;
     const next = ok ? target : null;
-    const blocked = ok ? null : m;
-    if (this.dragging && JSON.stringify(next) === JSON.stringify(this.target) && this.blocked === blocked && this.over === null) return;
+    if (this.dragging && JSON.stringify(next) === JSON.stringify(this.target) && this.refused === !ok && this.over === null) return;
     this.target = next;
-    this.blocked = blocked;
+    this.refused = !ok;
     this.over = null;
     this.dragging = true;
     if (ok && folded && target.group) {
@@ -1070,7 +1072,7 @@ export class Spaces {
     this.pressed = null;
     this.over = null;
     this.target = null;
-    this.blocked = null;
+    this.refused = false;
     this.dragging = false;
   }
 
@@ -1625,10 +1627,9 @@ export class Spaces {
         const source = spaces()[this.pressed];
         const ok = source && (source.machine ?? null) === (w.machine ?? null);
         const over = ok ? i : null;
-        const blocked = ok ? null : (w.machine ?? null);
-        if (this.over === over && this.blocked === blocked && !this.target) return;
+        if (this.over === over && this.refused === !ok && !this.target) return;
         this.over = over;
-        this.blocked = blocked;
+        this.refused = !ok;
         this.target = null;
         if (i !== this.pressed) this.dragging = true;
         cx.notify();
@@ -1885,7 +1886,8 @@ export class Spaces {
               })
               .children(rows),
           )
-          .when(this.contentH > this.viewH + 1, (el) => el.child(this.thumb(t))),
+          .when(this.contentH > this.viewH + 1, (el) => el.child(this.thumb(t)))
+          .when(this.dragging && !collapsed, (el) => el.child(this.dragZones(t))),
       );
   }
 }
