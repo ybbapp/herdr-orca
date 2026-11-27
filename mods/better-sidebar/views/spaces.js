@@ -48,7 +48,10 @@ const repoRoot = (g) => JSON.parse(g.repo)[1].replace(/\/\.git\/?$/, "");
 const projectOf = (w, g) => (g?.repo ? (shared("projects.settings") ?? {})[JSON.stringify([w.machine ?? null, repoRoot(g)])] ?? null : null);
 // The name a row shows: a space you named keeps it; a project's main checkout shows its display name.
 const shownName = (w, g) => (!w.named && g && !g.linked && projectOf(w, g)?.name) || w.name;
-const rowHeight = ({ tree }) => (tree ? 28 : 30);
+// The title line's height: the detail line and the agents hang under it, so the title
+// must sit at the top instead of being centred in a tall box (which reads as empty space).
+const TITLE_H = 30;
+const TREE_TITLE_H = 28;
 
 // The tree helpers are being added next door. Until they land, this local copy keeps the
 // sidebar loading and follows the same parent/cycle rules; once present, theirs wins.
@@ -1480,19 +1483,18 @@ export class Spaces {
 
   row({ w, i, g, tree }, t) {
     const detail = this.hasDetail(w, g);
+    const titleH = tree ? TREE_TITLE_H : TITLE_H;
     const row = v_flex()
       .relative()
       .id(`space-${w.id}`)
       .px(8)
-      .h(rowHeight({ tree }) + (detail ? 20 : 0))
       .flex_none()
-      .justify_center()
       .rounded(8)
       .when(w.active, (el) => el.bg(t.selected))
       .when(!w.active, (el) => el.hover((s) => s.bg(t.hover)))
       .when(this.pressed === i && this.over !== i, (el) => el.opacity(0.5))
       .on_mouse_down("right", () => this.menu(w))
-      .child(this.rowTitle(w, g, tree, t))
+      .child(v_flex().h(titleH).flex_none().justify_center().child(this.rowTitle(w, g, tree, t)))
       .when(detail, (el) => el.child(this.detailLine(w, g, t, Boolean(tree))));
     if (this.pressed !== null && this.over === i && this.pressed !== i)
       row.child(this.dropLine(i, t));
