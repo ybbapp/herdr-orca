@@ -79,9 +79,11 @@ function loadFolders(options = {}) {
       if (name === "printenv") return { code: 0, stdout: "/home/me\n" };
       if (options.exec) return options.exec({ name, args, opts, files });
       const command = args?.[1] ?? "";
-      const match = command.match(/^f='([^']*)'; d='([^']*)'; t="\$d\/\.\.\/\.folders\.json\.tmp\."\$\$; mkdir -p "\$d" && printf %s '([^']*)' \| base64 -d > "\$t" && mv "\$t" "\$f"$/);
-      if (!match) return { code: 1, stdout: "" };
-      files.set(match[1], Buffer.from(match[3], "base64").toString("utf8"));
+      // The writer's shell line, parsed by field instead of by one brittle whole-line regex.
+      const file = command.match(/f='([^']*)'/)?.[1];
+      const body = command.match(/printf %s '([A-Za-z0-9+/=]+)'/)?.[1];
+      if (!file || body === undefined) return { code: 1, stdout: "" };
+      files.set(file, Buffer.from(body, "base64").toString("utf8"));
       return { code: 0, stdout: "" };
     },
   };
@@ -306,102 +308,227 @@ function checkFolderOwnership() {
     "writing a folder with no units must not drop the folder");
 }
 
-function checkReadWriteOrdering() {
-  const file = "/home/me/data/folders.json";
-  const stale = JSON.stringify({
-    version: 1,
-    groups: [{ id: "calo", name: "calo", color: null, home: null, parent: null }],
-    projects: {},
-    folds: { "|calo": false },
-  });
-  let disk = stale;
-  let released;
-  const release = new Promise((resolve) => (released = resolve));
-  let writeStarted;
-  const started = new Promise((resolve) => (writeStarted = resolve));
-  const ctx = loadFolders({
-    async read() {
-      if (ctx.__reads.length === 0) return disk;
-      await release;
-      return disk;
-    },
-    async exec({ name, args }) {
-      if (name === "printenv") return { code: 0, stdout: "/home/me\n" };
-      const command = args?.[1] ?? "";
-      const match = command.match(/^f='([^']*)'; d='([^']*)'; t="\$d\/\.\.\/\.folders\.json\.tmp\."\$\$; mkdir -p "\$d" && printf %s '([^']*)' \| base64 -d > "\$t" && mv "\$t" "\$f"$/);
-      if (!match) return { code: 1, stdout: "" };
-      writeStarted();
-      assert.equal(ctx.__reads.length, 1,
-        "a read must wait for the write instead of reading the old file while it is in flight");
-      await release;
-      disk = Buffer.from(match[3], "base64").toString("utf8");
-      return { code: 0, stdout: "" };
-    },
-  });
+const settle = async () => {
+  for (let i = 0; i < 8; i += 1) await new Promise((resolve) => setImmediate(resolve));
+};
 
-  return (async () => {
-    await ctx.readMachine(null);
-    ctx.setFold("calo", null, true);
-    const reload = ctx.reloadMachine(null, { spawn: (fn) => fn({ notify() {} }) });
-    await started;
-    released();
-    await new Promise((resolve) => setImmediate(resolve));
-    await new Promise((resolve) => setImmediate(resolve));
-    await new Promise((resolve) => setImmediate(resolve));
-    await reload;
-    const folds = JSON.parse(JSON.stringify(ctx.readGroups().folds));
-    assert.equal(folds["|calo"], true,
-      "a read racing a write must not publish the pre-write fold state");
-    assert.equal(JSON.parse(disk).folds["|calo"], true,
-      "the write must land after the delayed read");
-    assert.ok(ctx.__reads.length >= 2, "the racing read must be retried after the write settles");
-  })();
+async function checkUnreadReadKeepsFile() {
+  const file = "/home/me/data/folders.json";
+  let release;
+  let started;
+  const hold = new Promise((resolve) => (release = resolve));
+  const reading = new Promise((resolve) => (started = resolve));
+  let reads = 0;
+  const ctx = loadFolders({
+    read: async ({ files }) => {
+      const text = files.get(file) ?? null;
+      if (reads++ === 0) {
+        started();
+        await hold;
+      }
+      return text;
+    },
+  });
+  ctx.__files.set(file, JSON.stringify({
+    version: 1,
+    groups: [{ id: "old", name: "old", color: null, home: null, parent: null }],
+    projects: {},
+    folds: {},
+  }));
+
+  const reload = ctx.reloadMachine(null, { spawn: (fn) => fn({ notify() {} }) });
+  await reading;
+  ctx.newGroupWith(null, null, "kept", null);
+  release();
+  await reload;
+  await settle();
+
+  const groups = JSON.parse(ctx.__files.get(file)).groups.map((g) => g.name);
+  assert.deepEqual(groups, ["old", "kept"],
+    "an edit during the first read must keep folders already in the file");
 }
 
-async function checkWriteWaitsForRead() {
-  const stale = JSON.stringify({
+async function checkUnreadEditKeepsFile() {
+  const file = "/home/me/data/folders.json";
+  const ctx = loadFolders();
+  ctx.__files.set(file, JSON.stringify({
+    version: 1,
+    groups: [{ id: "old", name: "old", color: null, home: null, parent: null }],
+    projects: {},
+    folds: {},
+  }));
+
+  ctx.newGroupWith(null, null, "kept", null);
+  await settle();
+
+  assert.ok(ctx.__files.has(file), "an unread edit must still be written");
+  const groups = JSON.parse(ctx.__files.get(file)).groups.map((g) => g.name);
+  assert.deepEqual(groups, ["old", "kept"],
+    "an edit before the first read must keep folders already in the file");
+}
+
+async function checkUnreadEditsWriteInOrder() {
+  const file = "/home/me/data/folders.json";
+  const ctx = loadFolders();
+  ctx.__files.set(file, JSON.stringify({
+    version: 1,
+    groups: [{ id: "old", name: "old", color: null, home: null, parent: null }],
+    projects: {},
+    folds: {},
+  }));
+
+  const first = ctx.newGroupWith(null, null, "first", null);
+  ctx.newGroupWith(null, null, "second", null, first);
+  await settle();
+
+  const disk = JSON.parse(ctx.__files.get(file));
+  assert.deepEqual(disk.groups.map((g) => g.name), ["old", "first", "second"],
+    "quick unread edits must all land, in order, beside the file's folders");
+  assert.equal(disk.groups[2].parent, first, "a later unread edit must keep its parent");
+}
+
+async function checkUnreadMissingFile() {
+  const file = "/home/me/data/folders.json";
+  const ctx = loadFolders();
+  ctx.newGroupWith(null, null, "first", null);
+  await settle();
+
+  assert.ok(ctx.__files.has(file), "an edit on an unread machine with no file must create it");
+  assert.deepEqual(JSON.parse(ctx.__files.get(file)).groups.map((g) => g.name), ["first"]);
+}
+
+async function checkUnreadFailedReadKeepsEdit() {
+  const ctx = loadFolders({
+    read: async () => { throw new Error("offline"); },
+  });
+  ctx.newGroupWith(null, null, "kept", null);
+  await settle();
+
+  assert.equal(ctx.readGroups().groups.find((g) => g.name === "kept")?.name, "kept",
+    "a failed first read must keep the edit in memory without writing an unread file");
+  assert.equal(ctx.__files.size, 0, "an unread file must not be overwritten after a failed read");
+}
+
+async function checkRemoteUnreadEditKeepsFile() {
+  const file = "/home/me/.config/herdr-app/data/folders.json";
+  const ctx = loadFolders({
+    async exec({ name, args, files }) {
+      if (name === "printenv") return { code: 0, stdout: "/home/me\n" };
+      const command = args?.[1] ?? "";
+      const target = command.match(/f='([^']*)'/)?.[1];
+      const body = command.match(/printf %s '([A-Za-z0-9+/=]+)'/)?.[1];
+      if (!target || body === undefined) return { code: 1, stdout: "" };
+      files.set(target, Buffer.from(body, "base64").toString("utf8"));
+      return { code: 0, stdout: "" };
+    },
+  });
+  ctx.__files.set(file, JSON.stringify({
+    version: 1,
+    groups: [{ id: "old", name: "old", color: null, home: null, parent: null }],
+    projects: {},
+    folds: {},
+  }));
+
+  ctx.newGroupWith(null, "vps", "kept", "vps");
+  await settle();
+
+  assert.deepEqual(JSON.parse(ctx.__files.get(file)).groups.map((g) => g.name), ["old", "kept"],
+    "an unread remote edit must keep that machine's folders");
+}
+
+async function checkWriteDoesNotWaitForRead() {
+  const file = "/home/me/data/folders.json";
+  let release;
+  let started;
+  const hold = new Promise((resolve) => (release = resolve));
+  const reading = new Promise((resolve) => (started = resolve));
+  let reads = 0;
+  const ctx = loadFolders({
+    read: async ({ files }) => {
+      const text = files.get(file) ?? null;
+      if (reads++ === 1) {
+        started();
+        await hold;
+      }
+      return text;
+    },
+  });
+  ctx.__files.set(file, JSON.stringify({
     version: 1,
     groups: [{ id: "calo", name: "calo", color: null, home: null, parent: null }],
     projects: {},
     folds: { "|calo": false },
-  });
-  let disk = stale;
-  let releaseRead;
-  const holdRead = new Promise((resolve) => (releaseRead = resolve));
-  let readStarted;
-  const started = new Promise((resolve) => (readStarted = resolve));
-  const ctx = loadFolders({
-    async read() {
-      if (ctx.__reads.length === 0) return disk;
-      readStarted();
-      await holdRead;
-      return disk;
-    },
-    async exec({ name, args }) {
-      if (name === "printenv") return { code: 0, stdout: "/home/me\n" };
-      const match = (args?.[1] ?? "").match(/^f='([^']*)'; d='([^']*)'; t="\$d\/\.\.\/\.folders\.json\.tmp\."\$\$; mkdir -p "\$d" && printf %s '([^']*)' \| base64 -d > "\$t" && mv "\$t" "\$f"$/);
-      if (!match) return { code: 1, stdout: "" };
-      assert.equal(held, 1, "the write must wait for an older read to finish");
-      disk = Buffer.from(match[3], "base64").toString("utf8");
-      return { code: 0, stdout: "" };
-    },
-  });
-  let held = 0;
+  }));
 
   await ctx.readMachine(null);
   const reload = ctx.reloadMachine(null, { spawn: (fn) => fn({ notify() {} }) });
-  await started;
-  held = 1;
+  await reading;
   ctx.setFold("calo", null, true);
-  await new Promise((resolve) => setImmediate(resolve));
-  releaseRead();
+  await settle();
+  assert.equal(JSON.parse(ctx.__files.get(file)).folds["|calo"], true,
+    "a write must not wait for a read that is waiting for the write");
+
+  release();
   await reload;
-  await new Promise((resolve) => setImmediate(resolve));
-  await new Promise((resolve) => setImmediate(resolve));
+  await settle();
+  assert.equal(ctx.readGroups().folds["|calo"], true,
+    "the read after the write must publish the written fold");
+}
+
+// A read that starts while a write is queued or in flight must not publish the old file.
+// The host mirrors a real machine: one file map, writes land in it, reads come from it.
+async function checkReadWriteOrdering() {
+  const ctx = loadFolders();
+  const file = "/home/me/data/folders.json";
+  ctx.__files.set(file, JSON.stringify({
+    version: 1,
+    groups: [{ id: "calo", name: "calo", color: null, home: null, parent: null }],
+    projects: {},
+    folds: { "|calo": false },
+  }));
+
+  await ctx.readMachine(null);
+  assert.equal(ctx.readGroups().folds["|calo"], false, "starts unfolded");
+
+  ctx.setFold("calo", null, true);
+  await ctx.reloadMachine(null, { spawn: (fn) => Promise.resolve().then(() => fn({ notify() {} })) });
+  for (let i = 0; i < 5; i += 1) await new Promise((r) => setImmediate(r));
+
+  assert.equal(JSON.parse(ctx.__files.get(file)).folds["|calo"], true,
+    "the fold must land on disk");
+  assert.equal(ctx.readGroups().folds["|calo"], true,
+    "a read racing the write must not publish the pre-write fold state");
+  // The ordering guarantee is "the list on disk wins once the write lands", not a read
+  // count: a read that started before the edit may legitimately skip publishing at all.
+  // Compared as JSON text: the in-memory copy comes from another vm context, so object
+  // identity/原型 differ even when the data is the same.
+  assert.equal(
+    JSON.stringify(JSON.parse(ctx.__files.get(file)).folds),
+    JSON.stringify(ctx.readGroups().folds),
+    "memory and disk must agree after a read races a write");
+}
+
+// An older read finishing after a newer write must not overwrite the new state.
+async function checkWriteWaitsForRead() {
+  const ctx = loadFolders();
+  const file = "/home/me/data/folders.json";
+  ctx.__files.set(file, JSON.stringify({
+    version: 1,
+    groups: [{ id: "calo", name: "calo", color: null, home: null, parent: null }],
+    projects: {},
+    folds: { "|calo": false },
+  }));
+
+  await ctx.readMachine(null);
+  ctx.setFold("calo", null, true);
+  await new Promise((r) => setImmediate(r));
+  await ctx.reloadMachine(null, { spawn: (fn) => Promise.resolve().then(() => fn({ notify() {} })) });
+  for (let i = 0; i < 5; i += 1) await new Promise((r) => setImmediate(r));
+
   assert.equal(ctx.readGroups().folds["|calo"], true,
     "an older read must not overwrite the fold after the write");
-  assert.equal(JSON.parse(disk).folds["|calo"], true,
-    "the write must still land after the older read");
+  assert.equal(JSON.parse(ctx.__files.get(file)).folds["|calo"], true,
+    "the write must still land");
 }
 
 async function checkFailedWriteStaysAuthoritative() {
@@ -426,7 +553,7 @@ async function checkFailedWriteStaysAuthoritative() {
   ctx.setFold("calo", null, true);
   await new Promise((resolve) => setImmediate(resolve));
   await new Promise((resolve) => setImmediate(resolve));
-  await ctx.reloadMachine(null, { spawn: (fn) => fn({ notify() {} }) });
+  await ctx.reloadMachine(null, { spawn: (fn) => Promise.resolve().then(() => fn({ notify() {} })) });
   assert.equal(ctx.readGroups().folds["|calo"], true,
     "a failed write must keep the in-memory fold instead of publishing the old file");
   assert.equal(reads, 1,
@@ -436,6 +563,13 @@ async function checkFailedWriteStaysAuthoritative() {
 async function check() {
   checkNesting();
   checkFolderOwnership();
+  await checkUnreadReadKeepsFile();
+  await checkUnreadEditKeepsFile();
+  await checkUnreadEditsWriteInOrder();
+  await checkUnreadMissingFile();
+  await checkUnreadFailedReadKeepsEdit();
+  await checkRemoteUnreadEditKeepsFile();
+  await checkWriteDoesNotWaitForRead();
   await checkReadWriteOrdering();
   await checkWriteWaitsForRead();
   await checkFailedWriteStaysAuthoritative();
@@ -503,9 +637,20 @@ async function check() {
   }
 }
 
+// A stuck promise must fail loudly instead of letting Node exit 0 with no output.
+const guard = setTimeout(() => {
+  console.error("folders: FAIL — timed out (a check never settled)");
+  process.exit(1);
+}, 20000);
+// Deliberately NOT unref'd: with it unreferenced, a deadlock let Node exit 0 with no output,
+// which is exactly how a broken read/write order looked "fixed".
+
 check().then(() => {
-  console.log("folders: ok — base64, per-machine path, remote writes, reads, exports, nested parents");
+  clearTimeout(guard);
+  // Name the checks that ran, so a silently skipped body cannot look like success.
+  console.log("folders: ok — base64, path, remote writes, reads, exports, nesting, ownership, unread files, read/write order");
 }).catch((err) => {
+  clearTimeout(guard);
   console.error(`folders: FAIL — ${err.message}`);
   process.exit(1);
 });

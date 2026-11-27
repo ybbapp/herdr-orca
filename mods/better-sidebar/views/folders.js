@@ -377,12 +377,9 @@ const quote = (s) => `'${String(s).replace(/'/g, "'\\''")}'`;
 // Writes machine m's file from a snapshot. Never publishes: the caller already has the
 // change in memory and has published it. Returns whether the file was written.
 async function writeMachine(m, next) {
-  // A read that started just before this write must finish before the file changes.
-  for (let i = 0; i < 3; i++) {
-    const read = reading.get(m);
-    if (!read) break;
-    await read.catch(() => {});
-  }
+  // Never wait for a read here: a read waits for its machine's write (see readOnce), so
+  // waiting back would wedge both forever. A read that began before this write notices the
+  // version bump and re-reads once the write has landed.
   try {
     const file = await path(m);
     const dir = file.includes("/") ? file.slice(0, file.lastIndexOf("/")) : ".";
@@ -461,12 +458,24 @@ export function changeGroups(fn, ms) {
   const touched = new Set(ms.map(machine));
   for (const m of touched) {
     data.set(m, partOf(m, next));
-    if (loaded.has(m)) versions.set(m, (versions.get(m) ?? 0) + 1);
-    else pending.set(m, [...(pending.get(m) ?? []), fn]);
+    // Every edit bumps the version, loaded or not: a read that started before this edit
+    // must not publish the list it read.
+    versions.set(m, (versions.get(m) ?? 0) + 1);
+    // Until the file has been read, replay the edit onto the file's own list once it arrives
+    // (see drainPending). Writing now would replace folders this window has never seen.
+    if (!loaded.has(m)) pending.set(m, [...(pending.get(m) ?? []), fn]);
   }
   publish(readGroups());
   for (const m of touched) {
-    if (loaded.has(m)) queueWrite(m, data.get(m));
+    if (loaded.has(m)) {
+      // A read in flight would otherwise replace this fresh edit with the file it is reading;
+      // it retries and ends up reading what this write produced.
+      queueWrite(m, data.get(m));
+    } else {
+      // A machine with no read yet (including no file at all) is read first; its pending edit
+      // is applied to what the file holds and written from there.
+      readOnce(m).catch(() => {});
+    }
   }
 }
 
@@ -477,9 +486,10 @@ function drainPending(m) {
   pending.delete(m);
   const merged = clone(readGroups());
   for (const fn of fns) fn(merged);
-  data.set(m, partOf(m, merged));
+  const next = partOf(m, merged);
+  data.set(m, next);
   versions.set(m, (versions.get(m) ?? 0) + 1);
-  queueWrite(m, data.get(m));
+  queueWrite(m, next);
   return true;
 }
 
