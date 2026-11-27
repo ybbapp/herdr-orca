@@ -5,6 +5,7 @@ import { div } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input } from "gpui-base";
 import { props, theme, closeOverlay, openOverlay } from "herdr";
 import { TEXT, SIZE, RADIUS, Icon } from "./ui.js";
+import { Spaces } from "./spaces.js";
 import {
   changeGroups,
   childrenOf,
@@ -93,6 +94,196 @@ export function setParent(id, parent) {
     if (g) g.parent = parent ?? null;
   }, [home]);
 }
+
+// Where a dragged folder lands: before another sibling, or inside a folder as its last child.
+// The move is written to the dragged folder's own machine, where the groups array is its order.
+// folders.js's optional helper: moveGroup(id, m, beforeId) moves the folder within machine
+// m's array (beforeId null = last among its siblings). It must keep the folder and its tree.
+function placeFolder(id, parent, beforeId = null) {
+  const s = readGroups();
+  const folder = s.groups.find((g) => g.id === id);
+  if (!folder) return false;
+  const home = folder.home ?? null;
+  const parentId = parent ?? null;
+  const target = parentId ? s.groups.find((g) => g.id === parentId) : null;
+  if (parentId && (!target || (target.home ?? null) !== home || underFolder(s, parentId, id))) return false;
+  const before = beforeId ? s.groups.find((g) => g.id === beforeId) : null;
+  if (beforeId && (!before || (before.home ?? null) !== home || before.id === id)) return false;
+
+  changeGroups((st) => {
+    const at = st.groups.findIndex((g) => g.id === id && (g.home ?? null) === home);
+    if (at < 0) return;
+    const [moved] = st.groups.splice(at, 1);
+    moved.parent = parentId;
+    let to = beforeId ? st.groups.findIndex((g) => g.id === beforeId && (g.home ?? null) === home) : -1;
+    if (to < 0) {
+      // Last among this parent's children, not merely the end of the whole machine's list.
+      to = st.groups.length;
+      for (let i = st.groups.length - 1; i >= 0; i -= 1) {
+        const g = st.groups[i];
+        if ((g.home ?? null) === home && (g.parent ?? null) === parentId) { to = i + 1; break; }
+      }
+    }
+    st.groups.splice(to, 0, moved);
+  }, [home]);
+  return true;
+}
+
+// Reorder a folder among its siblings. It keeps its parent; only the groups array moves.
+export const moveGroup = (id, beforeId = null) => {
+  const s = readGroups();
+  const folder = s.groups.find((g) => g.id === id);
+  const before = beforeId ? s.groups.find((g) => g.id === beforeId) : null;
+  if (!folder || (beforeId && (!before || (before.home ?? null) !== (folder.home ?? null)))) return false;
+  if (before && (before.parent ?? null) !== (folder.parent ?? null)) return false;
+  return placeFolder(id, folder.parent ?? null, beforeId);
+};
+
+// Move a folder inside another folder on the same machine. A folder never becomes its own
+// child, nor a child of one below it.
+export const moveGroupInto = (id, parent) => {
+  const folder = readGroups().groups.find((g) => g.id === id);
+  if (!folder || !parent || parent === id) return false;
+  return placeFolder(id, parent, null);
+};
+
+// Folder drag state. The folder list is drawn by spaces.js; this object is the one place
+// that knows what a folder drag means, while the storage writes above stay in folders.js.
+const folderDrag = { id: null, from: null, active: false, over: null };
+
+const clearFolderDrag = () => {
+  folderDrag.id = null;
+  folderDrag.from = null;
+  folderDrag.active = false;
+  folderDrag.over = null;
+};
+
+// The same rectangle test a hit target would do, against the header's own bounds.
+const insideHeader = (bounds, position) =>
+  Boolean(bounds && position &&
+    position.x >= bounds.x && position.x <= bounds.x + bounds.width &&
+    position.y >= bounds.y && position.y <= bounds.y + bounds.height);
+
+function overFolder(id, localY, height) {
+  const s = readGroups();
+  const source = s.groups.find((g) => g.id === folderDrag.id);
+  const target = s.groups.find((g) => g.id === id);
+  if (!source || !target || target.id === source.id) return null;
+  if ((target.home ?? null) !== (source.home ?? null)) {
+    return { id: target.id, blocked: true, before: false, into: false };
+  }
+  // Top of a sibling header reorders; the rest of a header is the re-parent target.
+  const siblings = groupsOn(s, target.home ?? null)
+    .filter((g) => (g.parent ?? null) === (target.parent ?? null));
+  const sibling = (target.parent ?? null) === (source.parent ?? null);
+  const from = siblings.findIndex((g) => g.id === source.id);
+  const to = siblings.findIndex((g) => g.id === target.id);
+  const before = sibling && localY < Math.min(15, (height ?? 30) * 0.45);
+  if (before) return { id: target.id, blocked: false, before: true, after: from >= 0 && to >= 0 && from < to, into: false };
+  if (underFolder(s, target.id, source.id)) return null;
+  return { id: target.id, blocked: false, before: false, after: false, into: true };
+}
+
+// A press on a folder header arms a drag; movement past a few pixels turns it on, so a click
+// still folds the folder and a right-click still opens its menu.
+export function folderHeaderDown(id, position) {
+  const folder = readGroups().groups.find((g) => g.id === id);
+  clearFolderDrag();
+  if (!folder) return;
+  folderDrag.id = folder.id;
+  folderDrag.from = position ?? null;
+}
+
+export function folderHeaderMove(id, event, cx) {
+  if (!folderDrag.id) return;
+  if (event.pressed_button && event.pressed_button !== "left") {
+    clearFolderDrag();
+    cx.notify();
+    return;
+  }
+  const from = folderDrag.from;
+  if (!folderDrag.active && from && event.position) {
+    const moved = Math.abs(event.position.x - from.x) + Math.abs(event.position.y - from.y);
+    if (moved < 4) return;
+    folderDrag.active = true;
+  }
+  if (!folderDrag.active) return;
+  const next = insideHeader(event.bounds, event.position)
+    ? overFolder(id, event.local_position?.y ?? 0, event.bounds?.height)
+    : (folderDrag.over?.id === id ? null : folderDrag.over);
+  if (JSON.stringify(next) === JSON.stringify(folderDrag.over)) return;
+  folderDrag.over = next;
+  cx.notify();
+}
+
+export function folderHeaderUp(id, cx) {
+  if (folderDrag.id !== id) return false;
+  const source = folderDrag.id;
+  const over = folderDrag.active ? folderDrag.over : null;
+  clearFolderDrag();
+  let changed = false;
+  if (over && !over.blocked) {
+    if (over.before) {
+      // Dropping down the list lands after the target; dropping up lands before it.
+      let beforeId = over.id;
+      if (over.after) {
+        const s = readGroups();
+        const target = s.groups.find((g) => g.id === over.id);
+        const siblings = groupsOn(s, target?.home ?? null)
+          .filter((g) => (g.parent ?? null) === (target?.parent ?? null));
+        const at = siblings.findIndex((g) => g.id === over.id);
+        beforeId = siblings[at + 1]?.id ?? null;
+      }
+      changed = moveGroup(source, beforeId);
+    } else changed = moveGroupInto(source, over.id);
+  }
+  cx?.notify?.();
+  return changed;
+}
+
+// What a header paints while a folder drag is over it: a line for a reorder, a light fill
+// for a re-parent, and a refusal colour across machines.
+export const folderDropMark = (id) => {
+  if (folderDrag.over?.id !== id) return null;
+  if (folderDrag.over.blocked) return "blocked";
+  return folderDrag.over.into ? "into" : folderDrag.over.after ? "after" : "before";
+};
+
+// Add folder dragging to a header drawn by spaces.js. Top zone: reorder among siblings;
+// body: drop inside this folder. Calls are no-ops until spaces.js opts in by importing this
+// function; the drop rules themselves stay here.
+export function decorateFolderHeader(header, group, m, t, cx) {
+  if (!header || typeof header.on_mouse_down !== "function") return header;
+  const mark = folderDropMark(group.id);
+  if (mark === "before") header.border_t_2().border_color(t.accent);
+  else if (mark === "after") header.border_b_2().border_color(t.accent);
+  else if (mark === "into") header.border_1().border_color(t.accent).bg(t.accent + "1f");
+  else if (mark === "blocked") header.border_1().border_color(t.ansi1).bg(t.ansi1 + "1a");
+  // The source header observes the whole window, so a drag keeps following once it leaves.
+  return header
+    .on_mouse_down("left", (e) => folderHeaderDown(group.id, e.position))
+    .on_window_mouse_move((e, cx) => folderHeaderMove(group.id, e, cx))
+    .on_window_mouse_up("left", (_e, cx) => folderHeaderUp(group.id, cx));
+}
+
+// Temporary bridge while only views/groups.js may change. Called when the sidebar's Spaces
+// class is made; a direct decorateFolderHeader(header, group, m, t) in its groupHeader
+// replaces this one-liner without changing any rule above.
+export function installFolderDrag(Spaces, cx) {
+  if (typeof Spaces !== "function" || !Spaces.prototype || Spaces.prototype.__folderDrag) return;
+  if (typeof Spaces.prototype.groupHeader !== "function") return;
+  const original = Spaces.prototype.groupHeader;
+  Spaces.prototype.groupHeader = function (group, m, ids, folded, t) {
+    return decorateFolderHeader(original.call(this, group, m, ids, folded, t), group, m, t);
+  };
+  Spaces.prototype.__folderDrag = true;
+  cx?.notify?.();
+}
+
+// Temporary module bridge: spaces.js imports this file already. A microtask waits until
+// Spaces itself has been declared, then the one wrapper above makes folder headers draggable.
+// Remove this line once spaces.js calls decorateFolderHeader(header, group, m, t) directly.
+Promise.resolve().then(() => installFolderDrag(Spaces));
 
 export class Groups {
   init(_props, cx) {
