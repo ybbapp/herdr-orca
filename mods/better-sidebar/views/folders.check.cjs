@@ -207,8 +207,88 @@ function checkNesting() {
   assert.deepEqual(ids(ctx.childrenOf(s, null, root)), [grandkid]);
 }
 
+function checkFolderOwnership() {
+  const ctx = loadFolders();
+  const repo = JSON.stringify(["elo", "/Users/evlic/x/.git"]);
+  const space = "space:elo/sp123";
+  const text = JSON.stringify({
+    version: 1,
+    groups: [
+      { id: "local", name: "Local", color: null, home: null, parent: null },
+      { id: "empty", name: "Empty", color: null, home: null, parent: null },
+    ],
+    projects: { [repo]: "local", [space]: "local" },
+    folds: {},
+  });
+
+  const round = vm.runInContext(
+    `(() => {
+      const repo = ${JSON.stringify(repo)};
+      const space = ${JSON.stringify(space)};
+      const first = parseText(${JSON.stringify(text)}, null);
+      const part = partOf(null, first);
+      const disk = diskForm(null, part);
+      const second = parseText(JSON.stringify(disk), null);
+      return { first, part, disk, second };
+    })()`, ctx);
+  const copy = (v) => JSON.parse(JSON.stringify(v));
+  const projects = copy(round.first.projects);
+
+  assert.deepEqual(Object.keys(projects).sort(), [repo, space].sort(),
+    "a local folder must keep units that live on another machine");
+  assert.equal(projects[repo], "local", "a foreign repo key must stay filed");
+  assert.equal(projects[space], "local", "a foreign space key must stay filed");
+  assert.deepEqual(Object.keys(copy(round.part.projects)).sort(), [repo, space].sort(),
+    "partOf must select projects by the folder's home, not the unit's machine");
+  assert.deepEqual(copy(round.disk.projects), { [repo]: "local", [space]: "local" },
+    "diskForm(null, ...) must not localize or rewrite keys on another machine");
+  assert.deepEqual(copy(round.second.projects), projects,
+    "parseText -> diskForm -> parseText must round-trip foreign unit keys unchanged");
+  assert.deepEqual(copy(round.second.groups).map((g) => g.id), ["local", "empty"],
+    "a folder with no local units must survive the round-trip");
+
+  const remote = vm.runInContext(
+    `(() => {
+      const repo = ${JSON.stringify(repo)};
+      const space = ${JSON.stringify(space)};
+      const localRepo = JSON.stringify(["vps", "/home/vps/x/.git"]);
+      const localSpace = "space:vps/s9";
+      const next = {
+        groups: [{ id: "vps-folder", name: "VPS", color: null, home: "vps", parent: null }],
+        projects: { [repo]: "vps-folder", [space]: "vps-folder", [localRepo]: "vps-folder", [localSpace]: "vps-folder" },
+        folds: {},
+      };
+      const disk = diskForm("vps", partOf("vps", next));
+      const back = parseText(JSON.stringify(disk), "vps");
+      return { disk, back };
+    })()`, ctx);
+  assert.deepEqual(copy(remote.disk.projects), {
+    [repo]: "vps-folder",
+    [space]: "vps-folder",
+    [JSON.stringify([null, "/home/vps/x/.git"])]: "vps-folder",
+    "space:s9": "vps-folder",
+  }, "vps's file must localize only its own keys and keep elo's keys intact");
+  assert.deepEqual(copy(remote.back.projects), {
+    [repo]: "vps-folder",
+    [space]: "vps-folder",
+    [JSON.stringify(["vps", "/home/vps/x/.git"])]: "vps-folder",
+    "space:vps/s9": "vps-folder",
+  }, "a remote file's own units must come back qualified, with foreign units unchanged");
+
+  const empty = vm.runInContext(
+    `(() => {
+      const first = parseText(JSON.stringify({ version: 1, groups: [
+        { id: "empty", name: "Empty", color: null, home: null, parent: null },
+      ], projects: {}, folds: {} }), null);
+      return parseText(JSON.stringify(diskForm(null, partOf(null, first))), null);
+    })()`, ctx);
+  assert.deepEqual(copy(empty.groups).map((g) => g.id), ["empty"],
+    "writing a folder with no units must not drop the folder");
+}
+
 function check() {
   checkNesting();
+  checkFolderOwnership();
   const bodies = [
     ["pure ASCII", "Orca folders: notes, branches and tabs"],
     ["CJK", "文件夹 / 项目 / 工作树"],

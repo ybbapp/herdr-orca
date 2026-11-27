@@ -6,9 +6,11 @@
 // On disk a machine writes its own local form (a machine cannot know the name other
 // machines call it): home: null, ["<null>", dir], "space:<local id>", "|<id>". Reading
 // translates those into this window's world (home: m, [m, dir], "space:m/id", "m|id");
-// writing strips them back. Each machine's folders are kept in memory here, and the
-// merged view is computed from all of them, so the order files finish reading does not
-// matter. Herdr's shared value is only a mirror for other mod copies.
+// writing strips only this machine's keys back. A folder may hold units from any
+// machine, so a key already naming another machine is kept exactly as it is. Each
+// machine's folders are kept in memory here, and the merged view is computed from all
+// of them, so the order files finish reading does not matter. Herdr's shared value is
+// only a mirror for other mod copies.
 //
 // { version: 1, groups: [{ id, name, color, home, parent }],
 //   projects: { <unit key>: <group id> }, folds: { "<machine>|<id>": bool } }
@@ -242,14 +244,14 @@ function unitMachineOf(key) {
   }
 }
 
-// A key from machine m's file, in this window's words; null when it belongs to another machine.
+// A key from machine m's file, in this window's words. A key that already names a
+// machine is left untouched: a local folder may hold a unit from anywhere.
 function qualifyKey(key, m) {
   if (key.startsWith("space:")) {
     const rest = key.slice(6);
     const owner = machineOfSpaceId(rest);
-    if (m === null) return owner === null ? key : null;
-    if (owner === null) return `space:${m}/${rest}`;
-    return owner === m ? key : null;
+    if (owner !== null) return key;
+    return m === null ? key : `space:${m}/${rest}`;
   }
   let tuple;
   try {
@@ -259,19 +261,25 @@ function qualifyKey(key, m) {
   }
   if (!Array.isArray(tuple) || typeof tuple[1] !== "string") return null;
   const owner = tuple[0] ?? null;
-  if (m === null) return owner === null ? JSON.stringify([null, tuple[1]]) : null;
-  if (owner === null) return JSON.stringify([m, tuple[1]]);
-  return owner === m ? JSON.stringify([m, tuple[1]]) : null;
+  if (owner !== null) return key;
+  return m === null ? key : JSON.stringify([m, tuple[1]]);
 }
 
-// A window key back in machine m's local form.
+// A window key back in machine m's local form. Keys on other machines stay as they are.
 function localKey(key, m) {
   if (key.startsWith("space:")) {
     const rest = key.slice(6);
-    const prefix = m === null ? null : `${m}/`;
-    return prefix && rest.startsWith(prefix) ? `space:${rest.slice(prefix.length)}` : key;
+    const owner = machineOfSpaceId(rest);
+    if (owner !== m || owner === null) return key;
+    return `space:${rest.slice(owner.length + 1)}`;
   }
-  const tuple = JSON.parse(key);
+  let tuple;
+  try {
+    tuple = JSON.parse(key);
+  } catch {
+    return key;
+  }
+  if (!Array.isArray(tuple) || (tuple[0] ?? null) !== m) return key;
   return JSON.stringify([null, tuple[1]]);
 }
 
@@ -290,9 +298,10 @@ function partOf(m, next) {
       id: g.id, name: g.name ?? "", color: g.color ?? null, home: m, parent: g.parent ?? null,
     }));
 
+  const homeOfId = new Map(next.groups.map((g) => [g.id, g.home ?? null]));
   const projects = {};
   for (const [k, id] of Object.entries(next.projects)) {
-    if (unitMachineOf(k) === m) projects[k] = id;
+    if (homeOfId.get(id) === m) projects[k] = id;
   }
 
   // Folding is per machine: keep the folds this machine made, even for a folder it only shows.
