@@ -36,7 +36,9 @@ function toggleSidebar() {
   });
 }
 
-const clean = (s) => (s ?? "").replace(/^[^\p{L}\p{N}]+/u, "").trim();
+// Title text comes from the terminal/repo and is not always a string (a number-shaped
+// window title, a program key); only strings can be cleaned.
+const clean = (s) => (typeof s === "string" ? s : "").replace(/^[^\p{L}\p{N}]+/u, "").trim();
 
 export function lead(tab, all = panes()) {
   // A tab can be gone (or not known yet) while a space's agents still list it.
@@ -46,6 +48,7 @@ export function lead(tab, all = panes()) {
 }
 
 export function title(tab, l) {
+  if (!tab) return "";
   const prog = l?.program?.name;
   const live = clean(l?.title);
   const telling =

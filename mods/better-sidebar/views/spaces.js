@@ -910,12 +910,9 @@ export class Spaces {
         this.hoverFolder = next;
         cx.notify();
       })
-      // A double-click renames: its second click puts the fold back first.
-      .on_click((e) => {
-        toggleFold(group.id, m);
-        // Renaming writes the folder's own machine, not whichever section was clicked.
-        if (e.click_count === 2) openNameDialog(group.id, group.home ?? null);
-      })
+      // A click (single or double) only folds. Renaming lives in the ⋯ menu, so a stray
+      // second click can never open a rename box over the folder you were reading.
+      .on_click(() => toggleFold(group.id, m))
       .on_mouse_down("right", () => this.groupMenu(group, m))
       .on_mouse_move((_e, cx) => this.dragOver({ group: group.id, m }, m, cx, folded))
       .on_mouse_up("left", (_e, cx) => this.dropOn({ group: group.id, m }, cx))
