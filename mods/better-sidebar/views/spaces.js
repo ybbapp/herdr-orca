@@ -1351,6 +1351,7 @@ export class Spaces {
   detailLine(w, g, t, tree) {
     const status = this.checkoutStatus(w);
     const branch = this.shownBranch(g);
+    const ports = this.ports(w);
     return h_flex()
       .id(`space-detail-${w.id}`)
       .h(20)
@@ -1381,6 +1382,16 @@ export class Spaces {
             .on_mouse_up("left", (_e, cx) => cx.stop_propagation())
             .on_click(() => openNote(w))
             .child(Icon("note", 13)),
+        ),
+      )
+      .when(ports.length > 0, (el) =>
+        el.child(
+          div()
+            .id(`space-ports-${w.id}`)
+            .flex_none()
+            .text_color(t.muted)
+            .tooltip(`${ports.length} live port${ports.length === 1 ? "" : "s"}: ${ports.map((p) => p.port).join(", ")}`)
+            .child(Icon("plug", 13)),
         ),
       )
       .when(Boolean(status?.issue), (el) => el.child(this.issueBadge(w, t)))
@@ -1654,6 +1665,8 @@ export class Spaces {
 
   rowTitle(w, g, tree, t) {
     const ports = this.ports(w);
+    // A port is the title's only cue when there is no detail line; with one, it stays below.
+    const portOnTitle = ports.length > 0 && !this.hasDetail(w, g);
     return h_flex()
       .gap(9)
       .items_center()
@@ -1666,7 +1679,7 @@ export class Spaces {
       .when((Boolean(tree) || !this.isMain(g)) && this.hasAgents(w, g) && (this.hovering === w.id || this.agentsHidden(w, g)), (el) =>
         el.child(this.foldAgentsButton(w, g, t)),
       )
-      .when(ports.length > 0, (el) =>
+      .when(portOnTitle, (el) =>
         el.child(
           div()
             .id(`space-ports-${w.id}`)
