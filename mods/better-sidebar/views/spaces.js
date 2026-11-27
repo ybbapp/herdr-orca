@@ -1333,7 +1333,8 @@ export class Spaces {
   hasDetail(w, g) {
     const status = this.checkoutStatus(w);
     const moved = w.active && (g?.ahead > 0 || g?.behind > 0);
-    return Boolean(this.shownBranch(g) || moved || status?.prs.length || status?.issue || status?.error || this.ports(w).length || this.foldedSummary(w, g) || this.sleeping(w) || noteOf(w));
+    // A live port sits on the title line, so ports alone don't need a detail line.
+    return Boolean(this.shownBranch(g) || moved || status?.prs.length || status?.issue || status?.error || this.foldedSummary(w, g) || this.sleeping(w) || noteOf(w));
   }
 
   // Set by the hibernate mod while a space is asleep: { at, count }.
@@ -1350,7 +1351,6 @@ export class Spaces {
   detailLine(w, g, t, tree) {
     const status = this.checkoutStatus(w);
     const branch = this.shownBranch(g);
-    const ports = this.ports(w);
     return h_flex()
       .id(`space-detail-${w.id}`)
       .h(20)
@@ -1381,16 +1381,6 @@ export class Spaces {
             .on_mouse_up("left", (_e, cx) => cx.stop_propagation())
             .on_click(() => openNote(w))
             .child(Icon("note", 13)),
-        ),
-      )
-      .when(ports.length > 0, (el) =>
-        el.child(
-          div()
-            .id(`space-ports-${w.id}`)
-            .flex_none()
-            .text_color(t.muted)
-            .tooltip(`${ports.length} live port${ports.length === 1 ? "" : "s"}: ${ports.map((p) => p.port).join(", ")}`)
-            .child(Icon("plug", 13)),
         ),
       )
       .when(Boolean(status?.issue), (el) => el.child(this.issueBadge(w, t)))
@@ -1494,7 +1484,7 @@ export class Spaces {
       .when(!w.active, (el) => el.hover((s) => s.bg(t.hover)))
       .when(this.pressed === i && this.over !== i, (el) => el.opacity(0.5))
       .on_mouse_down("right", () => this.menu(w))
-      .child(v_flex().h(titleH).flex_none().justify_center().child(this.rowTitle(w, g, tree, t)))
+      .child(this.rowTitle(w, g, tree, t).h(titleH).flex_none())
       .when(detail, (el) => el.child(this.detailLine(w, g, t, Boolean(tree))));
     if (this.pressed !== null && this.over === i && this.pressed !== i)
       row.child(this.dropLine(i, t));
@@ -1663,6 +1653,7 @@ export class Spaces {
   }
 
   rowTitle(w, g, tree, t) {
+    const ports = this.ports(w);
     return h_flex()
       .gap(9)
       .items_center()
@@ -1674,6 +1665,16 @@ export class Spaces {
       .when(!tree && Boolean(g) && !g.linked, (el) => el.child(this.repoButtons(w, g, t)))
       .when((Boolean(tree) || !this.isMain(g)) && this.hasAgents(w, g) && (this.hovering === w.id || this.agentsHidden(w, g)), (el) =>
         el.child(this.foldAgentsButton(w, g, t)),
+      )
+      .when(ports.length > 0, (el) =>
+        el.child(
+          div()
+            .id(`space-ports-${w.id}`)
+            .flex_none()
+            .text_color(t.muted)
+            .tooltip(`${ports.length} live port${ports.length === 1 ? "" : "s"}: ${ports.map((p) => p.port).join(", ")}`)
+            .child(Icon("plug", 13)),
+        ),
       );
   }
 
