@@ -22,6 +22,10 @@ Modified files:
   a moon and "Asleep" on a space the hibernate mod put to sleep; every + (Spaces, a machine's
   header, "New space there") starts beside the selected space in its current folder when
   targeting that machine; otherwise it uses that machine's home.
+  "New space" from a folder header's + (or the new-space-here shortcut on a filed space) is
+  filed into that folder once it appears, and the folder opens if it was folded; the note
+  follows the space while its Git key settles (repo unit, not a stray `space:<id>`), never
+  steals an already-filed repo, and is dropped when it expires or its folder is deleted.
   It shares its drawn space order, and `agent.next` / `agent.prev` follow that order.
   The list scrolls itself (wheel, a draggable thumb) so it can follow the active space's row.
 - `views/panel-toggle.js`: also takes `next-space` / `prev-space`, stepping through spaces in the list's order,
@@ -36,6 +40,7 @@ Modified files:
   "Closes #N", or a branch number checked against GitHub) and carries it with the PRs.
 - `mod.json`: settings for this layout.
 
-Added files: `views/card.js`, `views/groups.js`, `views/space-agents.js`, `views/space-nav.js`, `git/project-icons.js`, and icons
+Added files: `views/card.js`, `views/groups.js`, `views/space-agents.js`, `views/space-nav.js`,
+`views/file-new-space.js`, `git/project-icons.js`, and icons
 (`bot`, `moon`, `copy`, `ellipsis`, `external`, `folder`, `folder-plus`, `github`, `issue`, `issue-closed`,
 `panel-bottom`, `plug`). Removed: `mod.schema.json`, `icons/sliders.svg`.

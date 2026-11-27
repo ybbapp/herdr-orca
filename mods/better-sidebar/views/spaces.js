@@ -37,6 +37,7 @@ import { groupTint, readGroups, groupsOn, isFolded, setFold, toggleFold, fileUnd
 import { readMachines, refreshMachine, reloadMachine, migrateShared, unitMachineOf, dueRetries, retryWrite } from "./folders.js";
 import * as folderData from "./folders.js";
 import * as groupUi from "./groups.js";
+import { createIntent, claimSpaces, fileClaimedSpaces, pruneIntents } from "./file-new-space.js";
 
 const CARD_DELAY_MS = 450;
 const CARD_CLOSE_MS = 250;
@@ -177,6 +178,8 @@ export class Spaces {
     }
     this.worktreeCount = {};
     this.worktreeIds = {}; // repo key -> its worktree spaces' ids
+    // "New space in <folder>" notes, each waiting for the one space space.new will add.
+    this.fileIntents = [];
     this.agents = new SpaceAgents();
     // The list scrolls itself so it can follow the active space: Herdr can't move
     // a native scroll area from code. Heights come from sized().
@@ -303,6 +306,7 @@ export class Spaces {
     for (const s of sp) if (!this.shown.has(s.id)) this.born[s.id] ??= now;
     const ps = panes();
     this.trackFolderMachines(cx);
+    this.fileNewSpaces(sp, ps, cx);
     this.reloadWhenVisible(cx);
     this.retryFailedWrites();
     this.publishParents(sp, ps, cx);
@@ -323,6 +327,36 @@ export class Spaces {
     if (due.size) this.refreshGit(due, cx);
     this.askIcons(now, cx);
     if (sp.some((s) => !this.shown.has(s.id))) cx.notify();
+  }
+
+  // A space made from a folder's "+" is filed after it appears. The click could not know
+  // its id, so `newSpaceIn` left a note; here that note claims the new space on its machine
+  // and keeps it in the folder as Git settles its unit key (see views/file-new-space.js).
+  fileNewSpaces(sp, ps, cx) {
+    if (!this.fileIntents.length) return;
+    const now = Date.now();
+    pruneIntents(this.fileIntents, now);
+    if (!this.fileIntents.length) return;
+    claimSpaces(this.fileIntents, sp);
+    const byId = new Map(sp.map((w) => [w.id, w]));
+    const ctx = {
+      groups: () => readGroups(),
+      space: (id) => byId.get(id) ?? null,
+      keyOf: (w) => this.git[checkoutKey(w, ps)]?.repo ?? `space:${w.id}`,
+      // Git has answered for this space's checkout once this.git holds its key (a repo, or
+      // null for "not a repository") and that answer was not a transient failure (unsure).
+      // Until then a `space:<id>` key is only a placeholder, kept so it is filed by repo.
+      settled: (w) => {
+        const key = checkoutKey(w, ps);
+        return key in this.git && !this.unsure.has(key);
+      },
+      folderOf: (key, s) => s.projects[key] ?? null,
+      file: (key, folderId, m) => fileUnder(key, folderId, m),
+      unfolder: (key, m) => fileUnder(key, null, m),
+      folded: (id, m) => isFolded(readGroups(), id, m),
+      expand: (id, m) => setFold(id, m, false),
+    };
+    if (fileClaimedSpaces(this.fileIntents, ctx, now)) cx.notify();
   }
 
   // Places whose git could have changed: new ones (a new space, a cd), where a
@@ -1106,6 +1140,9 @@ export class Spaces {
     const group = s.groups.find((g) => g.id === folderId);
     if (!group) return this.newSpace(this.focusedMachine());
     const m = group.home ?? null;
+    // space.new returns no id, so remember what this machine already had and claim the
+    // next space to appear for this folder (see checkNew / fileNewSpaces).
+    this.fileIntents.push(createIntent(folderId, m, spaces()));
     const folder = this.folderStart(group);
     if (folder) return run("space.new", { machine: m ?? "", folder });
     const fallback = m ? this.remoteHome[m] : home();
