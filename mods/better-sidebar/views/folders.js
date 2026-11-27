@@ -30,6 +30,11 @@ const loaded = new Set();
 const reading = new Map();
 // One write chain per machine: a later write always lands after an earlier one.
 const writes = new Map();
+// The latest queued write per machine, or absent once it settles.
+const writing = new Map();
+// In-memory changes that are not on disk yet. A failed write stays here, so its old file
+// cannot replace the list this window is showing.
+const dirty = new Set();
 // Bumped by a change, so a read that started before it cannot land stale data.
 const versions = new Map();
 // Edits made before a machine's file was read: applied to the file's list once it arrives,
@@ -105,32 +110,50 @@ async function path(m) {
 function readOnce(m) {
   if (reading.has(m)) return reading.get(m);
   const read = (async () => {
-    await gate;
-    const version = versions.get(m) ?? 0;
-    let text;
-    try {
-      text = await readTextFile(await path(m), on(m));
-    } catch {
-      // Unreachable or no HOME: keep what this machine last showed.
-      return false;
+    for (;;) {
+      await gate;
+      // Never read the old file while this machine's new list is on its way to disk.
+      const pending = writing.get(m);
+      if (pending) {
+        await pending.catch(() => {});
+        continue;
+      }
+      // A failed write leaves the old file behind: keep the in-memory list until a retry
+      // succeeds rather than publishing that stale file.
+      if (dirty.has(m) || failed.has(m)) return false;
+
+      const version = versions.get(m) ?? 0;
+      let text;
+      try {
+        text = await readTextFile(await path(m), on(m));
+      } catch {
+        // Unreachable or no HOME: keep what this machine last showed.
+        return false;
+      }
+      // A write started or memory changed while reading: wait and read the settled file.
+      if (writing.has(m) || dirty.has(m) || failed.has(m) || (versions.get(m) ?? 0) !== version) {
+        const wait = writing.get(m);
+        if (wait) await wait.catch(() => {});
+        continue;
+      }
+
+      let next;
+      if (text === null) next = empty();
+      else {
+        const parsed = parseText(text, m);
+        // Empty or invalid JSON keeps the last good list rather than blanking the window.
+        if (!parsed) return false;
+        next = parsed;
+      }
+      const before = JSON.stringify(data.get(m) ?? null);
+      loaded.add(m);
+      data.set(m, next);
+      // Pending edits belong to this read even when the disk list itself did not change.
+      const drained = drainPending(m);
+      const changed = before !== JSON.stringify(next) || drained;
+      if (changed) publish(readGroups());
+      return changed;
     }
-    // A change landed while the file was being read: its copy in memory is newer.
-    if ((versions.get(m) ?? 0) !== version) return false;
-    let next;
-    if (text === null) next = empty();
-    else {
-      const parsed = parseText(text, m);
-      // Empty or invalid JSON keeps the last good list rather than blanking the window.
-      if (!parsed) return false;
-      next = parsed;
-    }
-    const before = JSON.stringify(data.get(m) ?? null);
-    loaded.add(m);
-    if (before === JSON.stringify(next)) return false;
-    data.set(m, next);
-    publish(readGroups());
-    drainPending(m);
-    return true;
   })();
   reading.set(m, read);
   return read.finally(() => reading.delete(m));
@@ -160,9 +183,8 @@ export function refreshMachine(m, cx) {
 export function reloadMachine(m, cx) {
   if (checking()) return;
   m = machine(m);
-  loaded.delete(m);
   cx.spawn(async (cx) => {
-    await readMachine(m, cx);
+    await readOnce(m);
     cx.notify();
   });
 }
@@ -329,7 +351,8 @@ function diskForm(m, part) {
 const BASE64 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
 // Base64 keeps any name, note or path out of the shell line; the file itself goes through
-// a temp file, so a half-written one never shows.
+// a temp file in the parent folder, so a half-written one never shows and the watched
+// data/ folder only sees the final rename.
 function base64(text) {
   const bytes = [];
   for (const ch of text) {
@@ -354,12 +377,19 @@ const quote = (s) => `'${String(s).replace(/'/g, "'\\''")}'`;
 // Writes machine m's file from a snapshot. Never publishes: the caller already has the
 // change in memory and has published it. Returns whether the file was written.
 async function writeMachine(m, next) {
+  // A read that started just before this write must finish before the file changes.
+  for (let i = 0; i < 3; i++) {
+    const read = reading.get(m);
+    if (!read) break;
+    await read.catch(() => {});
+  }
   try {
     const file = await path(m);
     const dir = file.includes("/") ? file.slice(0, file.lastIndexOf("/")) : ".";
     const body = JSON.stringify(diskForm(m, next), null, 2) + "\n";
-    // The temp name carries this process's id, so a half-written file is never reused.
-    const script = `f=${quote(file)}; t="$f.tmp."$$; mkdir -p ${quote(dir)} ` +
+    // The temp file sits beside data/, outside the watched folder. Its name carries this
+    // process's id, so a half-written file is never reused.
+    const script = `f=${quote(file)}; d=${quote(dir)}; t="$d/../.folders.json.tmp."$$; mkdir -p "$d" ` +
       `&& printf %s ${quote(base64(body))} | base64 -d > "$t" && mv "$t" "$f"`;
     const r = await exec("sh", ["-c", script], on(m));
     return r.code === 0;
@@ -373,10 +403,21 @@ async function writeMachine(m, next) {
 // the migration's own writes skip that gate so they cannot wait on themselves.
 function queueWrite(m, next, gated = true) {
   const snapshot = clone(next);
+  dirty.add(m);
   const prev = writes.get(m) ?? Promise.resolve();
-  const run = prev.catch(() => {}).then(() => (gated ? gate : null)).then(() => writeMachine(m, snapshot));
-  writes.set(m, run.catch(() => {}));
-  return run;
+  const run = prev.catch(() => {}).then(() => (gated ? gate : null))
+    .then(() => writeMachine(m, snapshot))
+    .then((ok) => {
+      noteWrite(m, ok);
+      if (ok) dirty.delete(m);
+      return ok;
+    });
+  const done = run.finally(() => {
+    if (writing.get(m) === done) writing.delete(m);
+  });
+  writing.set(m, done);
+  writes.set(m, done.catch(() => {}));
+  return done;
 }
 
 // A failed write backs off: 2s, 4s, 8s, ... up to a minute.
@@ -385,6 +426,7 @@ function noteWrite(m, ok) {
     failed.delete(m);
     return;
   }
+  dirty.add(m);
   const f = failed.get(m) ?? { attempts: 0, nextAt: 0 };
   f.attempts += 1;
   f.nextAt = Date.now() + Math.min(60000, 2000 * 2 ** Math.min(f.attempts - 1, 5));
@@ -399,9 +441,10 @@ export function dueRetries() {
 
 // Tries a machine's latest list again; the caller (the list's own timer) decides when.
 export function retryWrite(m) {
-  const next = data.get(machine(m));
-  if (!next) return;
-  queueWrite(machine(m), next, false).then((ok) => noteWrite(machine(m), ok));
+  m = machine(m);
+  const next = data.get(m);
+  if (!next || writing.has(m)) return;
+  queueWrite(m, next, false);
 }
 
 // Whether some machine's list still differs from its file.
@@ -423,21 +466,21 @@ export function changeGroups(fn, ms) {
   }
   publish(readGroups());
   for (const m of touched) {
-    if (loaded.has(m)) queueWrite(m, data.get(m)).then((ok) => noteWrite(m, ok));
+    if (loaded.has(m)) queueWrite(m, data.get(m));
   }
 }
 
 // Applies edits made while machine m's file was still unknown, now that it is read.
 function drainPending(m) {
   const fns = pending.get(m);
-  if (!fns?.length) return;
+  if (!fns?.length) return false;
   pending.delete(m);
   const merged = clone(readGroups());
   for (const fn of fns) fn(merged);
   data.set(m, partOf(m, merged));
   versions.set(m, (versions.get(m) ?? 0) + 1);
-  publish(readGroups());
-  queueWrite(m, data.get(m)).then((ok) => noteWrite(m, ok));
+  queueWrite(m, data.get(m));
+  return true;
 }
 
 // Folders belonging to one machine.

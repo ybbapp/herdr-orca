@@ -248,8 +248,8 @@ export class Spaces {
     this.watched = new Set(this.allMachines());
     cx.spawn(async (cx) => {
       for (;;) {
-        await watchFolder(`${appHome()}/data`);
-        reloadMachine(null, cx);
+        const changed = await watchFolder(`${appHome()}/data`);
+        if (changed.some((p) => p.slice(p.lastIndexOf("/") + 1) === "folders.json")) reloadMachine(null, cx);
       }
     });
     // Remote homes cannot be watched from here: re-read them every 8s, redrawing only

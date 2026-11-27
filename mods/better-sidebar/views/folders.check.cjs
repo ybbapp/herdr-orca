@@ -58,23 +58,43 @@ function callArguments(text, name) {
 }
 
 // Runs the real folders.js in a sandbox with a fake herdr host: one in-memory file per machine.
-function loadFolders() {
+function loadFolders(options = {}) {
   const sharedState = {};
+  const files = new Map();
+  const reads = [];
   const host = {
     appHome: () => "/home/me",
     checking: () => false,
     shared: (k) => sharedState[k],
     setShared: (k, v) => { sharedState[k] = JSON.parse(JSON.stringify(v)); },
-    readTextFile: async () => null,
-    exec: async () => ({ code: 0, stdout: "/home/me\n" }),
+    readTextFile: async (file, opts) => {
+      if (options.read) {
+        const value = await options.read({ file, opts, files, reads });
+        reads.push({ value, at: reads.length });
+        return value;
+      }
+      return files.has(file) ? files.get(file) : null;
+    },
+    exec: async (name, args, opts) => {
+      if (name === "printenv") return { code: 0, stdout: "/home/me\n" };
+      if (options.exec) return options.exec({ name, args, opts, files });
+      const command = args?.[1] ?? "";
+      const match = command.match(/^f='([^']*)'; d='([^']*)'; t="\$d\/\.\.\/\.folders\.json\.tmp\."\$\$; mkdir -p "\$d" && printf %s '([^']*)' \| base64 -d > "\$t" && mv "\$t" "\$f"$/);
+      if (!match) return { code: 1, stdout: "" };
+      files.set(match[1], Buffer.from(match[3], "base64").toString("utf8"));
+      return { code: 0, stdout: "" };
+    },
   };
   const body = source
     .replace(/^import [\s\S]*?;\r?\n/gm, "")
     .replace(/^export /gm, "")
     .replace(/^export \{[^}]*\};?$/gm, "")
-    + "\nObject.assign(globalThis, { readGroups, childrenOf, folderDepth, newGroupWith, deleteGroup, partOf, diskForm, parseText });";
+    + "\nObject.assign(globalThis, { readGroups, childrenOf, folderDepth, newGroupWith, deleteGroup, partOf, diskForm, parseText, readMachine, reloadMachine, setFold });";
   const ctx = vm.createContext({ ...host });
   vm.runInContext(body, ctx);
+  ctx.__files = files;
+  ctx.__reads = reads;
+  ctx.__shared = sharedState;
   return ctx;
 }
 
@@ -286,9 +306,139 @@ function checkFolderOwnership() {
     "writing a folder with no units must not drop the folder");
 }
 
-function check() {
+function checkReadWriteOrdering() {
+  const file = "/home/me/data/folders.json";
+  const stale = JSON.stringify({
+    version: 1,
+    groups: [{ id: "calo", name: "calo", color: null, home: null, parent: null }],
+    projects: {},
+    folds: { "|calo": false },
+  });
+  let disk = stale;
+  let released;
+  const release = new Promise((resolve) => (released = resolve));
+  let writeStarted;
+  const started = new Promise((resolve) => (writeStarted = resolve));
+  const ctx = loadFolders({
+    async read() {
+      if (ctx.__reads.length === 0) return disk;
+      await release;
+      return disk;
+    },
+    async exec({ name, args }) {
+      if (name === "printenv") return { code: 0, stdout: "/home/me\n" };
+      const command = args?.[1] ?? "";
+      const match = command.match(/^f='([^']*)'; d='([^']*)'; t="\$d\/\.\.\/\.folders\.json\.tmp\."\$\$; mkdir -p "\$d" && printf %s '([^']*)' \| base64 -d > "\$t" && mv "\$t" "\$f"$/);
+      if (!match) return { code: 1, stdout: "" };
+      writeStarted();
+      assert.equal(ctx.__reads.length, 1,
+        "a read must wait for the write instead of reading the old file while it is in flight");
+      await release;
+      disk = Buffer.from(match[3], "base64").toString("utf8");
+      return { code: 0, stdout: "" };
+    },
+  });
+
+  return (async () => {
+    await ctx.readMachine(null);
+    ctx.setFold("calo", null, true);
+    const reload = ctx.reloadMachine(null, { spawn: (fn) => fn({ notify() {} }) });
+    await started;
+    released();
+    await new Promise((resolve) => setImmediate(resolve));
+    await new Promise((resolve) => setImmediate(resolve));
+    await new Promise((resolve) => setImmediate(resolve));
+    await reload;
+    const folds = JSON.parse(JSON.stringify(ctx.readGroups().folds));
+    assert.equal(folds["|calo"], true,
+      "a read racing a write must not publish the pre-write fold state");
+    assert.equal(JSON.parse(disk).folds["|calo"], true,
+      "the write must land after the delayed read");
+    assert.ok(ctx.__reads.length >= 2, "the racing read must be retried after the write settles");
+  })();
+}
+
+async function checkWriteWaitsForRead() {
+  const stale = JSON.stringify({
+    version: 1,
+    groups: [{ id: "calo", name: "calo", color: null, home: null, parent: null }],
+    projects: {},
+    folds: { "|calo": false },
+  });
+  let disk = stale;
+  let releaseRead;
+  const holdRead = new Promise((resolve) => (releaseRead = resolve));
+  let readStarted;
+  const started = new Promise((resolve) => (readStarted = resolve));
+  const ctx = loadFolders({
+    async read() {
+      if (ctx.__reads.length === 0) return disk;
+      readStarted();
+      await holdRead;
+      return disk;
+    },
+    async exec({ name, args }) {
+      if (name === "printenv") return { code: 0, stdout: "/home/me\n" };
+      const match = (args?.[1] ?? "").match(/^f='([^']*)'; d='([^']*)'; t="\$d\/\.\.\/\.folders\.json\.tmp\."\$\$; mkdir -p "\$d" && printf %s '([^']*)' \| base64 -d > "\$t" && mv "\$t" "\$f"$/);
+      if (!match) return { code: 1, stdout: "" };
+      assert.equal(held, 1, "the write must wait for an older read to finish");
+      disk = Buffer.from(match[3], "base64").toString("utf8");
+      return { code: 0, stdout: "" };
+    },
+  });
+  let held = 0;
+
+  await ctx.readMachine(null);
+  const reload = ctx.reloadMachine(null, { spawn: (fn) => fn({ notify() {} }) });
+  await started;
+  held = 1;
+  ctx.setFold("calo", null, true);
+  await new Promise((resolve) => setImmediate(resolve));
+  releaseRead();
+  await reload;
+  await new Promise((resolve) => setImmediate(resolve));
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(ctx.readGroups().folds["|calo"], true,
+    "an older read must not overwrite the fold after the write");
+  assert.equal(JSON.parse(disk).folds["|calo"], true,
+    "the write must still land after the older read");
+}
+
+async function checkFailedWriteStaysAuthoritative() {
+  const text = JSON.stringify({
+    version: 1,
+    groups: [{ id: "calo", name: "calo", color: null, home: null, parent: null }],
+    projects: {},
+    folds: { "|calo": false },
+  });
+  let reads = 0;
+  const ctx = loadFolders({
+    read: async () => {
+      reads += 1;
+      return text;
+    },
+    exec: async ({ name }) => name === "printenv"
+      ? { code: 0, stdout: "/home/me\n" }
+      : { code: 1, stdout: "" },
+  });
+
+  await ctx.readMachine(null);
+  ctx.setFold("calo", null, true);
+  await new Promise((resolve) => setImmediate(resolve));
+  await new Promise((resolve) => setImmediate(resolve));
+  await ctx.reloadMachine(null, { spawn: (fn) => fn({ notify() {} }) });
+  assert.equal(ctx.readGroups().folds["|calo"], true,
+    "a failed write must keep the in-memory fold instead of publishing the old file");
+  assert.equal(reads, 1,
+    "a failed write must not be re-read as the authoritative list");
+}
+
+async function check() {
   checkNesting();
   checkFolderOwnership();
+  await checkReadWriteOrdering();
+  await checkWriteWaitsForRead();
+  await checkFailedWriteStaysAuthoritative();
   const bodies = [
     ["pure ASCII", "Orca folders: notes, branches and tabs"],
     ["CJK", "文件夹 / 项目 / 工作树"],
@@ -319,6 +469,8 @@ function check() {
     "folders.js must pass the machine to exec so a remote file is written remotely");
   assert.ok(/base64 -d/.test(source) && /\.tmp\./.test(source),
     "folders.js must write through a base64 decode into a unique temp file");
+  assert.ok(/\.\.\/\.folders\.json\.tmp\./.test(source),
+    "folders.js must stage its temp file outside the watched data folder");
 
   const readCalls = callArguments(source, "readTextFile");
   assert.ok(readCalls.length > 0, "folders.js must read machine files with readTextFile");
@@ -351,10 +503,9 @@ function check() {
   }
 }
 
-try {
-  check();
+check().then(() => {
   console.log("folders: ok — base64, per-machine path, remote writes, reads, exports, nested parents");
-} catch (err) {
+}).catch((err) => {
   console.error(`folders: FAIL — ${err.message}`);
   process.exit(1);
-}
+});
