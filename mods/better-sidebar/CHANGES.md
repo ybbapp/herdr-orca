@@ -26,6 +26,9 @@ Modified files:
   filed into that folder once it appears, and the folder opens if it was folded; the note
   follows the space while its Git key settles (repo unit, not a stray `space:<id>`), never
   steals an already-filed repo, and is dropped when it expires or its folder is deleted.
+  A filed space whose folder changes (a `cd` into another repo, or out of Git) stays in its
+  folder: the folder follows it to the new key (`views/follow-key.js`), unless that repo is
+  already filed elsewhere; a repo it leaves stays filed.
   It shares its drawn space order, and `agent.next` / `agent.prev` follow that order.
   The list scrolls itself (wheel, a draggable thumb) so it can follow the active space's row.
 - `views/panel-toggle.js`: also takes `next-space` / `prev-space`, stepping through spaces in the list's order,
@@ -41,6 +44,6 @@ Modified files:
 - `mod.json`: settings for this layout.
 
 Added files: `views/card.js`, `views/groups.js`, `views/space-agents.js`, `views/space-nav.js`,
-`views/file-new-space.js`, `git/project-icons.js`, and icons
+`views/file-new-space.js`, `views/follow-key.js`, `git/project-icons.js`, and icons
 (`bot`, `moon`, `copy`, `ellipsis`, `external`, `folder`, `folder-plus`, `github`, `issue`, `issue-closed`,
 `panel-bottom`, `plug`). Removed: `mod.schema.json`, `icons/sliders.svg`.

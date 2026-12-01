@@ -38,6 +38,7 @@ import { readMachines, refreshMachine, reloadMachine, migrateShared, unitMachine
 import * as folderData from "./folders.js";
 import * as groupUi from "./groups.js";
 import { createIntent, claimSpaces, fileClaimedSpaces, pruneIntents } from "./file-new-space.js";
+import { followKeys } from "./follow-key.js";
 
 const CARD_DELAY_MS = 450;
 const CARD_CLOSE_MS = 250;
@@ -180,6 +181,8 @@ export class Spaces {
     this.worktreeIds = {}; // repo key -> its worktree spaces' ids
     // "New space in <folder>" notes, each waiting for the one space space.new will add.
     this.fileIntents = [];
+    // Each space's last settled folder key, so a cd keeps it in its folder (see followFolders).
+    this.followed = new Map();
     this.agents = new SpaceAgents();
     // The list scrolls itself so it can follow the active space: Herdr can't move
     // a native scroll area from code. Heights come from sized().
@@ -307,6 +310,7 @@ export class Spaces {
     const ps = panes();
     this.trackFolderMachines(cx);
     this.fileNewSpaces(sp, ps, cx);
+    this.followFolders(sp, ps, cx);
     this.reloadWhenVisible(cx);
     this.retryFailedWrites();
     this.publishParents(sp, ps, cx);
@@ -327,6 +331,23 @@ export class Spaces {
     if (due.size) this.refreshGit(due, cx);
     this.askIcons(now, cx);
     if (sp.some((s) => !this.shown.has(s.id))) cx.notify();
+  }
+
+  // A filed space whose folder changes (a cd into another repo, or out of Git) gets a new
+  // unit key; carry its folder over so it stays where it was filed (views/follow-key.js).
+  followFolders(sp, ps, cx) {
+    const entries = sp.map((w) => {
+      const ck = checkoutKey(w, ps);
+      return {
+        id: w.id,
+        machine: w.machine ?? null,
+        key: this.git[ck]?.repo ?? `space:${w.id}`,
+        settled: ck in this.git && !this.unsure.has(ck),
+      };
+    });
+    const moves = followKeys(this.followed, entries, () => readGroups().projects);
+    for (const { key, folder, machine } of moves) fileUnder(key, folder, machine);
+    if (moves.length) cx.notify();
   }
 
   // A space made from a folder's "+" is filed after it appears. The click could not know
