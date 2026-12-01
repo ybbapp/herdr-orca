@@ -443,7 +443,10 @@ export class Spaces {
     return [key, ...(repo ? [...keys].filter((k) => this.git[k]?.repo === repo) : [])];
   }
 
+  // One at a time: a hung `hc` or remote exec must not pile up a task every 15s.
   refreshMachines(cx) {
+    if (this.refreshingMachines) return;
+    this.refreshingMachines = true;
     cx.spawn(async (cx) => {
       try {
         const r = await hc(["machine", "ls", "--json"]);
@@ -456,6 +459,8 @@ export class Spaces {
         }
       } catch {
         // Keep the last machine list if core is temporarily unavailable.
+      } finally {
+        this.refreshingMachines = false;
       }
       cx.notify();
     });

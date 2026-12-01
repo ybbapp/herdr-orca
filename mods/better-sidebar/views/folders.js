@@ -171,11 +171,20 @@ export async function readMachine(m, cx) {
 
 // Reads a machine's file again and redraws only when its list actually differs: the
 // remote poll can then run often without costing a window redraw every time.
+// One poll per machine at a time: a read that hangs (machine asleep, link down) must not
+// pile up a task every tick, since all mods share the runtime's host task limit.
+const polling = new Set();
 export function refreshMachine(m, cx) {
   if (checking()) return;
   m = machine(m);
+  if (polling.has(m)) return;
+  polling.add(m);
   cx.spawn(async (cx) => {
-    if (await readOnce(m)) cx.notify();
+    try {
+      if (await readOnce(m)) cx.notify();
+    } finally {
+      polling.delete(m);
+    }
   });
 }
 
