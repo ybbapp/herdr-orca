@@ -16,5 +16,5 @@ Version 2.0, and modified here (see mods/t3-actions/CHANGES.md).
 mods/usage-limits asks the claude and codex CLIs for usage the way Joseph Malicki's
 jmalicki/herdr-mod-ai-usage (MIT) does; no code is copied from it.
 
-mods/excalidraw bundles Excalidraw (MIT) and mods/file-icons bundles icons from the
-Material Icon Theme (MIT); their notices are in those folders.
+mods/file-icons bundles icons from the Material Icon Theme (MIT). Its notices
+are in that folder.

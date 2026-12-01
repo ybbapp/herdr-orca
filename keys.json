@@ -2,11 +2,7 @@
   "global": {
     "cmd-n": "mod.open:new-worktree",
     "cmd-g": "mod.open:open-vscode",
-    "cmd-shift-e": "mod.open:excalidraw",
     "cmd-shift-n": "mod.open:new-project"
-  },
-  "terminal": {
-    "cmd-shift-e": "mod.open:excalidraw"
   },
   "layout:orca": {
     "cmd-n": "my-tabs.new-space",

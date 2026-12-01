@@ -47,7 +47,7 @@ at 12,16 over the sidebar. The root background is `canvas`; terminals have 14×1
 
 Popups and dialogs: the Issues table (92% × 90%, frameless), the issue/PR viewer (86% × 90%), the
 worktree hover card (340px window beside the row), **Create worktree** (560 × 780), Add project,
-Project settings, Excalidraw (cmd-shift-e), Open in VS Code (cmd-g) and context menus (`my-menu`).
+Project settings, Open in VS Code (cmd-g) and context menus (`my-menu`).
 
 ## How it behaves
 
@@ -168,8 +168,7 @@ Project settings, Excalidraw (cmd-shift-e), Open in VS Code (cmd-g) and context 
   highlight as shell.
 - **Changes**: staging, commit/amend, history, diffs in one centre tab (Better Changes' own docs).
 - **Automations**: scheduled agent prompts, through the `herdr-automations` CLI.
-- Keys (merge `keys.json`): `cmd-n` new worktree, `cmd-shift-n` add project, `cmd-g` VS Code,
-  `cmd-shift-e` Excalidraw; in this layout `cmd-shift-a` toggles Agents, `cmd-shift-b` the right
+- Keys (merge `keys.json`): `cmd-n` new worktree, `cmd-shift-n` add project, `cmd-g` VS Code. In this layout, `cmd-shift-a` toggles Agents, `cmd-shift-b` the right
   panel, `cmd-alt-]` / `cmd-alt-[` next / previous space, `cmd-]` / `cmd-[` next / previous agent, `cmd-w` / `cmd-shift-w` close a tab / pane. Closing a tab by key asks first ("Close tab
   …?", Enter confirms); the tab's ×, its menu's Close and a pane's close button don't.
 
@@ -190,7 +189,7 @@ Project settings, Excalidraw (cmd-shift-e), Open in VS Code (cmd-g) and context 
   `automations`, `usage-limits` (`helpers/*.sh`), `live-ports`, `desktop-notifications`,
   `hibernate` (`core.js` snapshot/stop/start, `ui.js` dialogs, `settings.js` shared with
   `better-sidebar`), `resources` (`measure.js`),
-  `new-project`, `open-vscode`, `excalidraw`.
+  `new-project`, `open-vscode`.
 - Shared state keys: `live-ports`, `better-sidebar.hover`, `better-sidebar.inline-agents`,
   `better-sidebar.groups` (`{groups: [{id, name, color, home}], projects: {<unit>: <folder id>},
   folds: {"<machine>|<folder id>": bool}}`; a unit is a repo's `JSON.stringify([machine, git common
