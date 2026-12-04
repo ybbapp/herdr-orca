@@ -1,6 +1,6 @@
 // Next/previous space in the spaces list's order, which the list shares as it draws.
 import { spaces, focused, run, shared } from "herdr";
-import { readAgents, subTree } from "./space-agents.js";
+import { readAgents } from "./space-agents.js";
 
 export const ORDER_KEY = "better-sidebar.space-order";
 
@@ -22,7 +22,7 @@ export function stepSpace(dir) {
 export function stepAgent(dir) {
   const view = readAgents();
   const order = spaceOrder().flatMap((id) =>
-    (view.bySpace.get(id) ?? []).flatMap((a) => [a.address, ...subTree(view.all, a.address).map((s) => s.t.address).filter((x) => view.status.has(x))]));
+    (view.bySpace.get(id) ?? []).flatMap((a) => [a.address, ...view.tree(a.address).map((s) => s.t.address).filter((x) => view.status.has(x))]));
   const at = order.indexOf(focused()?.agent);
   if (at < 0) return run(dir > 0 ? "agent.next" : "agent.prev", {});
   run("agent.focus", { terminal: order[(at + dir + order.length) % order.length] });

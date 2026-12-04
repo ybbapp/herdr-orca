@@ -5,7 +5,7 @@ import { h_flex, v_flex } from "gpui-base";
 import { theme, run, updates, layout } from "herdr";
 import { IconButton } from "./ui.js";
 import { findNode } from "./find-node.js";
-import { inlineAgents, readAgents, tally, subTree, allSpaceIds } from "./space-agents.js";
+import { inlineAgents, readAgents, tally, allSpaceIds } from "./space-agents.js";
 import { kidStatus } from "./agents.js";
 
 export class Footer {
@@ -50,7 +50,7 @@ export class Footer {
     for (const list of view.bySpace.values())
       for (const a of list) {
         if (a.status === "blocked") return run("pane.focus", { pane: a.pane });
-        const sub = subTree(view.all, a.address).find((s) => kidStatus(s.t, view.status) === "blocked");
+        const sub = view.tree(a.address).find((s) => kidStatus(s.t, view.status) === "blocked");
         if (!sub) continue;
         const pane = view.paneOf.get(sub.t.address);
         return pane ? run("pane.focus", { pane }) : run("terminal.peek", { terminal: sub.t.address });

@@ -13,6 +13,31 @@ export function spaceFolder(space, paneList) {
 export const checkoutKey = (space, paneList) =>
   JSON.stringify([space.machine ?? null, spaceFolder(space, paneList)]);
 
+export function indexCheckouts(spaceList, paneList) {
+  const spaceByTab = new Map();
+  for (const space of spaceList) {
+    for (const tab of space.tabs ?? []) spaceByTab.set(tab.id, space);
+  }
+  const first = new Map();
+  const firstWithoutFolder = new Map();
+  for (const pane of paneList) {
+    const space = spaceByTab.get(pane.tab);
+    if (!space) continue;
+    if (pane.cwd && !first.has(space.id)) first.set(space.id, pane);
+    if (!pane.cwd && pane.cwd === space.folder && !firstWithoutFolder.has(space.id)) {
+      firstWithoutFolder.set(space.id, pane);
+    }
+  }
+  const bySpace = new Map();
+  for (const space of spaceList) {
+    const pane = first.get(space.id);
+    const folder = pane?.cwd || space.folder;
+    const branch = (pane ?? firstWithoutFolder.get(space.id))?.branch;
+    bySpace.set(space.id, { folder, branch, key: JSON.stringify([space.machine ?? null, folder]) });
+  }
+  return { bySpace, spaceByTab };
+}
+
 // Branch, ahead/behind and repository, or null if this isn't a repository.
 // Throws when Git couldn't be asked, so the caller keeps what it knew.
 export async function readCheckout(cwd, on) {

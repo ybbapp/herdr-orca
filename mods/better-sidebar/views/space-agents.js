@@ -19,20 +19,31 @@ export function readAgents() {
   const status = new Map(listed.map((a) => [a.address, a.status]));
   const parentOf = new Map(all.map((k) => [k.address, k.parent]));
   const bySpace = new Map();
+  const children = new Map();
+  for (const terminal of all) {
+    if (terminal.state !== "live") continue;
+    if (!children.has(terminal.parent)) children.set(terminal.parent, []);
+    children.get(terminal.parent).push(terminal);
+  }
+  const trees = new Map();
+  const tree = (address) => {
+    if (!trees.has(address)) trees.set(address, subTree(children, address));
+    return trees.get(address);
+  };
   // A sub-agent kept as a pane shows under its parent, not as its own agent.
   for (const a of listed) {
     if (status.has(parentOf.get(a.address))) continue;
     bySpace.set(a.space, [...(bySpace.get(a.space) ?? []), a]);
   }
-  return { listed, all, status, bySpace, paneOf: new Map(listed.map((a) => [a.address, a.pane])) };
+  return { listed, status, bySpace, tree, paneOf: new Map(listed.map((a) => [a.address, a.pane])) };
 }
 
 // Live sub-agents of `addr`, depth first, each with the tree lines in front of it.
-export function subTree(all, addr, lead = []) {
-  const kids = (Array.isArray(all) ? all : []).filter((k) => k.parent === addr && k.state === "live");
+function subTree(children, addr, lead = []) {
+  const kids = children.get(addr) ?? [];
   return kids.flatMap((k, i) => {
     const last = i === kids.length - 1;
-    return [{ t: k, lines: [...lead, last ? "└" : "├"] }, ...subTree(all, k.address, [...lead, last ? "" : "│"])];
+    return [{ t: k, lines: [...lead, last ? "└" : "├"] }, ...subTree(children, k.address, [...lead, last ? "" : "│"])];
   });
 }
 
@@ -48,7 +59,7 @@ export function tally(view, spaceIds) {
       statuses.push(a.status);
       if (a.status === "blocked") blocked++;
       if (a.status === "working") working++;
-      for (const s of subTree(view.all, a.address)) {
+      for (const s of view.tree(a.address)) {
         const st = kidStatus(s.t, view.status);
         subs++;
         statuses.push(st);
@@ -81,14 +92,14 @@ export class SpaceAgents {
   }
 
   // Read once per render; done and idle count as one state for the elapsed time.
-  refresh() {
+  refresh(spaceList, paneList) {
     this.view = readAgents();
     if (!this.changed || typeof this.changed !== "object" || Array.isArray(this.changed)) this.changed = {};
     this.shown = focused()?.agent;
-    this.label = agentLabel();
+    this.label = agentLabel(spaceList, paneList);
     const now = (this.now = Date.now());
     // A space whose layout is still arriving can have no tabs yet: read it as empty.
-    const tabs = new Map(spaces().flatMap((sp) => sp.tabs ?? []).map((tab) => [tab.id, tab]));
+    const tabs = new Map(spaceList.flatMap((sp) => sp.tabs ?? []).map((tab) => [tab.id, tab]));
     let dirty = false;
     for (const a of this.view.listed) {
       const s = a.status === "done" ? "idle" : a.status;
@@ -113,14 +124,14 @@ export class SpaceAgents {
     const out = [];
     for (const id of spaceIds)
       for (const a of this.view.bySpace.get(id) ?? [])
-        out.push(a.address, ...subTree(this.view.all, a.address).map((s) => s.t.address).filter((x) => this.view.status.has(x)));
+        out.push(a.address, ...this.view.tree(a.address).map((s) => s.t.address).filter((x) => this.view.status.has(x)));
     return out;
   }
 
   // The rows under a space; `indent` lines them up with the space's name.
   rows(spaceId, t, indent) {
     return (this.view.bySpace.get(spaceId) ?? []).flatMap((a) => {
-      const subs = subTree(this.view.all, a.address);
+      const subs = this.view.tree(a.address);
       const row = this.agentRow(a, subs, t, indent);
       if (this.folded.has(a.address)) return [row];
       return [row, ...subs.map((s) => this.subRow(s, t, indent + 6))];

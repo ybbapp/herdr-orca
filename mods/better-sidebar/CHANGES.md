@@ -31,6 +31,8 @@ Modified files:
   already filed elsewhere; a repo it leaves stays filed.
   It shares its drawn space order, and `agent.next` / `agent.prev` follow that order.
   The list scrolls itself (wheel, a draggable thumb) so it can follow the active space's row.
+  Rendering and polling share indexed checkout data within each pass, and the space navigation
+  order is reused when its inputs stay the same. Inline agent trees are indexed once per render.
 - `views/panel-toggle.js`: also takes `next-space` / `prev-space`, stepping through spaces in the list's order,
   and `next-agent` / `prev-agent`, stepping through agents as the list draws them (sub-agents under their parent).
 - `views/find-node.js`: `hasSpacesView`.
@@ -39,6 +41,7 @@ Modified files:
 - `views/agents.js`: sets agent order only when the layout has no spaces list; exports its helpers (status mark, icon, labels, durations) for the spaces list;
   a sub-agent kept as a pane shows only nested under its parent (not also
   as its own row), and clicking it focuses its pane instead of peeking.
+  Agent tab labels reuse a pane snapshot and cache each tab's label within the render.
 - `git/pr-status.js`: finds each checkout's issue (git-config link, PR closing references,
   "Closes #N", or a branch number checked against GitHub) and carries it with the PRs.
 - `mod.json`: settings for this layout.

@@ -24,7 +24,7 @@ import {
   appHome,
 } from "herdr";
 import { PRStatusObserver, prPlaceKey, prAppearance } from "../git/pr-status.js";
-import { spaceFolder, checkoutKey, readCheckout } from "../git/checkouts.js";
+import { spaceFolder, checkoutKey, indexCheckouts, readCheckout } from "../git/checkouts.js";
 import { findRepoIcon, pickedIcon } from "../git/project-icons.js";
 import { loadSettings, duration } from "../settings.js";
 import { findNode } from "./find-node.js";
@@ -47,9 +47,9 @@ const FOLDER_STEP = 14;
 // A repo's working folder, from the [machine, git common dir] key.
 const repoRoot = (g) => JSON.parse(g.repo)[1].replace(/\/\.git\/?$/, "");
 // A project's own settings (project-settings mod): display name and icon, keyed by machine and main checkout.
-const projectOf = (w, g) => (g?.repo ? (shared("projects.settings") ?? {})[JSON.stringify([w.machine ?? null, repoRoot(g)])] ?? null : null);
+const projectOf = (w, g, settings) => (g?.repo ? (settings ?? shared("projects.settings") ?? {})[JSON.stringify([w.machine ?? null, repoRoot(g)])] ?? null : null);
 // The name a row shows: a space you named keeps it; a project's main checkout shows its display name.
-const shownName = (w, g) => (!w.named && g && !g.linked && projectOf(w, g)?.name) || w.name;
+const shownName = (w, g, settings) => (!w.named && g && !g.linked && projectOf(w, g, settings)?.name) || w.name;
 // The title line's height: the detail line and the agents hang under it, so the title
 // must sit at the top instead of being centred in a tall box (which reads as empty space).
 const TITLE_H = 30;
@@ -271,8 +271,7 @@ export class Spaces {
 
   // A machine can show up with no open space (its list still has folders), so read its
   // file once when it first appears instead of polling every machine every few seconds.
-  trackFolderMachines(cx) {
-    const all = this.allMachines();
+  trackFolderMachines(cx, all = this.allMachines()) {
     for (const m of this.watched) if (!all.includes(m)) this.watched.delete(m);
     for (const m of all) {
       if (this.watched.has(m)) continue;
@@ -282,10 +281,10 @@ export class Spaces {
   }
 
   // Edits made on a machine while this window was hidden are picked up when it returns.
-  reloadWhenVisible(cx) {
+  reloadWhenVisible(cx, all) {
     const visible = Boolean(window()?.visible);
     if (visible && this.wasVisible === false) {
-      for (const m of this.allMachines()) if (m) refreshMachine(m, cx);
+      for (const m of all) if (m) refreshMachine(m, cx);
     }
     this.wasVisible = visible;
   }
@@ -308,26 +307,24 @@ export class Spaces {
     this.updateColors(sp);
     for (const s of sp) if (!this.shown.has(s.id)) this.born[s.id] ??= now;
     const ps = panes();
-    this.trackFolderMachines(cx);
-    this.fileNewSpaces(sp, ps, cx);
-    this.followFolders(sp, ps, cx);
-    this.reloadWhenVisible(cx);
+    const machineList = machines();
+    const allMachines = this.allMachines(sp, machineList);
+    this.trackFolderMachines(cx, allMachines);
+    const checkouts = indexCheckouts(sp, ps);
+    this.fileNewSpaces(sp, checkouts.bySpace, cx);
+    this.followFolders(sp, checkouts.bySpace, cx);
+    this.reloadWhenVisible(cx, allMachines);
     this.retryFailedWrites();
-    this.publishParents(sp, ps, cx);
+    this.publishParents(sp, checkouts.bySpace);
     this.publishOrder();
-    const places = sp.map((s) => {
-      const tabs = new Set((s.tabs ?? []).map((tab) => tab.id));
-      const folder = spaceFolder(s, ps);
-      return {
-        folder,
-        machine: s.machine,
-        branch:
-          ps.find((p) => tabs.has(p.tab) && p.cwd === folder)?.branch ??
-          this.git[prPlaceKey(s.machine, folder)]?.branch,
-      };
-    });
-    if (this.settings.pull_request_status) this.prObserver.refresh(places, cx);
-    const due = this.due(now, sp, ps, cx);
+    if (this.settings.pull_request_status) {
+      const places = sp.map((space) => {
+        const { folder, branch, key } = checkouts.bySpace.get(space.id);
+        return { folder, machine: space.machine, branch: branch ?? this.git[key]?.branch };
+      });
+      this.prObserver.refresh(places, cx);
+    }
+    const due = this.due(now, ps, checkouts, machineList, cx);
     if (due.size) this.refreshGit(due, cx);
     this.askIcons(now, cx);
     if (sp.some((s) => !this.shown.has(s.id))) cx.notify();
@@ -335,9 +332,9 @@ export class Spaces {
 
   // A filed space whose folder changes (a cd into another repo, or out of Git) gets a new
   // unit key; carry its folder over so it stays where it was filed (views/follow-key.js).
-  followFolders(sp, ps, cx) {
+  followFolders(sp, checkouts, cx) {
     const entries = sp.map((w) => {
-      const ck = checkoutKey(w, ps);
+      const { key: ck } = checkouts.get(w.id);
       return {
         id: w.id,
         machine: w.machine ?? null,
@@ -353,7 +350,7 @@ export class Spaces {
   // A space made from a folder's "+" is filed after it appears. The click could not know
   // its id, so `newSpaceIn` left a note; here that note claims the new space on its machine
   // and keeps it in the folder as Git settles its unit key (see views/file-new-space.js).
-  fileNewSpaces(sp, ps, cx) {
+  fileNewSpaces(sp, checkouts, cx) {
     if (!this.fileIntents.length) return;
     const now = Date.now();
     pruneIntents(this.fileIntents, now);
@@ -363,12 +360,12 @@ export class Spaces {
     const ctx = {
       groups: () => readGroups(),
       space: (id) => byId.get(id) ?? null,
-      keyOf: (w) => this.git[checkoutKey(w, ps)]?.repo ?? `space:${w.id}`,
+      keyOf: (w) => this.git[checkouts.get(w.id).key]?.repo ?? `space:${w.id}`,
       // Git has answered for this space's checkout once this.git holds its key (a repo, or
       // null for "not a repository") and that answer was not a transient failure (unsure).
       // Until then a `space:<id>` key is only a placeholder, kept so it is filed by repo.
       settled: (w) => {
-        const key = checkoutKey(w, ps);
+        const { key } = checkouts.get(w.id);
         return key in this.git && !this.unsure.has(key);
       },
       folderOf: (key, s) => s.projects[key] ?? null,
@@ -383,28 +380,27 @@ export class Spaces {
   // Places whose git could have changed: new ones (a new space, a cd), where a
   // command or an agent's turn just ended (a checkout, a commit, edits), those on
   // a machine that is back, and repos in view whose fallback is due.
-  due(now, spaceList, paneList, cx) {
+  due(now, paneList, { bySpace, spaceByTab }, machineList, cx) {
     const places = Object.create(null);
-    for (const space of spaceList) places[space.id] = checkoutKey(space, paneList);
-    const used = new Set(Object.values(places).filter((key) => JSON.parse(key)[1]));
+    const used = new Set();
+    for (const [id, { folder, key }] of bySpace) {
+      places[id] = key;
+      if (folder) used.add(key);
+    }
     const due = new Set([...used].filter((key) => !(key in this.git)));
 
-    this.addChangedBranches(due, now, spaceList, paneList, places);
+    this.addChangedBranches(due, now, bySpace);
     this.addRevisited(due, places, used);
-    this.addFinishedWork(due, spaceList, paneList, places, used);
-    this.addReconnected(due, used, cx);
+    this.addFinishedWork(due, spaceByTab, paneList, places, used);
+    this.addReconnected(due, used, machineList, cx);
     this.addFallbacks(due, now, used);
     return due;
   }
 
   // Branch names arrive live from Herdr. Refresh richer Git metadata promptly
   // after a checkout, without waiting for the slower fallback poll.
-  addChangedBranches(due, now, spaceList, paneList, places) {
-    for (const space of spaceList) {
-      const key = places[space.id];
-      const folder = spaceFolder(space, paneList);
-      const tabIDs = new Set((space.tabs ?? []).map((tab) => tab.id));
-      const branch = paneList.find((pane) => tabIDs.has(pane.tab) && pane.cwd === folder)?.branch;
+  addChangedBranches(due, now, checkouts) {
+    for (const { key, branch } of checkouts.values()) {
       const stale = branch && !this.unsure.has(key) && this.git[key]?.branch !== branch;
       if (stale && now - (this.checked[key] ?? 0) > 1000) due.add(key);
     }
@@ -419,25 +415,22 @@ export class Spaces {
   }
 
   // A completed command may have changed sibling worktrees' ahead/behind too.
-  addFinishedWork(due, spaceList, paneList, places, used) {
-    const spaceByTab = {};
-    for (const space of spaceList) {
-      for (const tab of space.tabs ?? []) spaceByTab[tab.id] = space;
-    }
+  addFinishedWork(due, spaceByTab, paneList, places, used) {
     const busy = {};
     for (const pane of paneList) {
-      if (!pane.terminal || !spaceByTab[pane.tab]) continue;
+      const space = spaceByTab.get(pane.tab);
+      if (!pane.terminal || !space) continue;
       busy[pane.pane] = pane.status === "working" || !(pane.program?.shell || pane.program?.agent);
       if (this.busy[pane.pane] && !busy[pane.pane]) {
-        const key = places[spaceByTab[pane.tab].id];
+        const key = places[space.id];
         this.sameRepo(key, used).forEach((k) => due.add(k));
       }
     }
     this.busy = busy;
   }
 
-  addReconnected(due, used, cx) {
-    for (const machine of machines()) {
+  addReconnected(due, used, machineList, cx) {
+    for (const machine of machineList) {
       const ready = machine.layout === "ready";
       if (ready && this.ready[machine.name] === false) {
         // It may have edited its folder list while disconnected: read that once now.
@@ -572,16 +565,19 @@ export class Spaces {
 
   // Tells the agents block, a separate copy, which main space each space belongs
   // to: the repository's open main checkout, else the repository's folder name.
-  publishParents(sp, ps, cx) {
-    const known = sp.map((w) => ({ w, g: this.git[checkoutKey(w, ps)] })).filter((r) => r.g);
+  publishParents(sp, checkouts) {
+    const known = sp.map((w) => ({ w, g: this.git[checkouts.get(w.id).key] })).filter((r) => r.g);
+    const mains = new Map();
+    for (const row of known) if (!row.g.linked && !mains.has(row.g.repo)) mains.set(row.g.repo, row);
+    const settings = shared("projects.settings") ?? {};
     const parents = {};
     for (const { w, g } of known) {
-      const main = known.find((r) => r.g.repo === g.repo && !r.g.linked);
+      const main = mains.get(g.repo);
       const folder = JSON.parse(g.repo)[1]
         .replace(/\/\.git\/?$/, "")
         .split("/")
         .pop();
-      parents[w.id] = { key: g.repo, label: (main && shownName(main.w, main.g)) || folder };
+      parents[w.id] = { key: g.repo, label: (main && shownName(main.w, main.g, settings)) || folder };
     }
     const text = JSON.stringify(parents);
     if (text === this.parentsText) return;
@@ -591,8 +587,7 @@ export class Spaces {
 
   // Space ids top to bottom as drawn: machines, your groups, repos with their
   // worktrees. Folded rows keep their spaces in place.
-  navOrder() {
-    const s = readGroups();
+  navOrder(s = readGroups()) {
     const { projects } = s;
     const units = [];
     for (const r of this.drawn ?? []) {
@@ -600,6 +595,8 @@ export class Spaces {
       if (r.tree && units.length) units[units.length - 1].ids.push(...ids);
       else units.push({ m: r.w.machine ?? null, key: this.keyOf(r), ids });
     }
+    const signature = JSON.stringify([units, projects, s.groups]);
+    if (signature === this.navSignature) return this.cachedNavOrder;
     const inGroup = (u, id) => projects[u.key] === id;
     const byGroup = (us, m) => {
       const shown = this.folderOrder(m, s);
@@ -607,12 +604,15 @@ export class Spaces {
         ...us.filter((u) => !shown.some(({ group }) => inGroup(u, group.id)))];
     };
     const remote = [...new Set(units.map((u) => u.m).filter(Boolean))].sort();
-    return [...new Set([null, ...remote].flatMap((m) => byGroup(units.filter((u) => u.m === m), m)).flatMap((u) => u.ids))];
+    const order = [...new Set([null, ...remote].flatMap((m) => byGroup(units.filter((u) => u.m === m), m)).flatMap((u) => u.ids))];
+    this.navSignature = signature;
+    this.cachedNavOrder = order;
+    return order;
   }
 
   // When the active space changes (keys, agent.next, a click), bring its row on screen.
-  scrollToActive() {
-    const active = spaces().find((w) => w.active)?.id;
+  scrollToActive(spaceList) {
+    const active = spaceList.find((w) => w.active)?.id;
     if (!active || active === this.scrolledTo || !this.viewH) return;
     const at = this.owners.findIndex((o) => o.ids.includes(active));
     const h = (key) => this.sizes[key];
@@ -676,15 +676,14 @@ export class Spaces {
 
   // Spaces in order, each worktree space moved under its main checkout's.
   ordered() {
-    const sp = spaces();
-    const ps = panes();
+    const { spaceList: sp, checkouts } = this.frame;
     const ready = (w) =>
       this.shown.has(w.id) ||
-      checkoutKey(w, ps) in this.git ||
+      checkouts.get(w.id).key in this.git ||
       Date.now() - (this.born[w.id] ??= Date.now()) > 1500;
     for (const w of sp) if (!this.shown.has(w.id) && ready(w)) this.shown.add(w.id);
     const list = sp
-      .map((w, i) => ({ w, i, g: this.git[checkoutKey(w, ps)] ?? null }))
+      .map((w, i) => ({ w, i, g: this.git[checkouts.get(w.id).key] ?? null }))
       .filter((r) => this.shown.has(r.w.id));
     // Each space's folder unit (a repo, or the space itself).
     this.unitKey = {};
@@ -694,6 +693,12 @@ export class Spaces {
     }
     const mains = new Set(list.filter((r) => r.g && !r.g.linked).map((r) => r.g.repo));
     const nested = (r) => r.g?.linked && mains.has(r.g.repo);
+    const worktrees = new Map();
+    for (const row of list) {
+      if (!nested(row)) continue;
+      if (!worktrees.has(row.g.repo)) worktrees.set(row.g.repo, []);
+      worktrees.get(row.g.repo).push(row);
+    }
     const out = [];
     const placed = new Set(); // repos whose worktrees are listed (under the first of its spaces)
     this.worktreeCount = {};
@@ -703,7 +708,7 @@ export class Spaces {
       out.push({ ...r, tree: null });
       if (!r.g || r.g.linked || placed.has(r.g.repo)) continue;
       placed.add(r.g.repo);
-      const kids = list.filter((k) => nested(k) && k.g.repo === r.g.repo);
+      const kids = worktrees.get(r.g.repo) ?? [];
       this.worktreeCount[r.g.repo] = kids.length;
       this.worktreeIds[r.g.repo] = kids.map((k) => k.w.id);
       // A folded repo keeps its worktrees out of the list (its row's chevron).
@@ -823,10 +828,10 @@ export class Spaces {
   }
 
   // Every machine this window shows, this computer first.
-  allMachines() {
+  allMachines(spaceList = spaces(), machineList = machines()) {
     // machines() knows every machine, including ones with no open space; spaces() catches a
     // remote whose layout isn't readable yet. This computer is always the first entry.
-    const remote = [...new Set([...machines().map((m) => m.name), ...spaces().map((s) => s.machine ?? null)])]
+    const remote = [...new Set([...machineList.map((m) => m.name), ...spaceList.map((s) => s.machine ?? null)])]
       .filter(Boolean)
       .sort();
     return [null, ...remote];
@@ -834,7 +839,7 @@ export class Spaces {
 
   // Folders under machine m: exactly that machine's own list.
   shownGroups(m) {
-    return groupsOn(readGroups(), m);
+    return groupsOn(this.frame?.groups ?? readGroups(), m);
   }
 
   // Folders under machine m as a tree, depth-first and at most three levels deep. A folder
@@ -883,9 +888,9 @@ export class Spaces {
   // A machine's rows under its folders, in folder order; Unfiled follows. While one of its
   // spaces is dragged, a zone at the end makes a new folder with it.
   groupedRows(rows, t, m) {
-    const s = readGroups();
+    const s = this.frame.groups;
     const draw = (r) => this.own(this.row(r, t), this.rowIds(r));
-    const shown = this.shownGroups(m);
+    const shown = new Set(groupsOn(s, m).map((group) => group.id));
     const units = [];
     for (const r of rows) {
       if (r.tree && units.length) units[units.length - 1].rows.push(r);
@@ -946,7 +951,7 @@ export class Spaces {
     }
     // Loose spaces sit beside the folders. Where a dragged unit can land is drawn over the
     // list (see dragZones), so the list itself is the same height whether or not you drag.
-    const rest = units.filter((u) => !shown.some((g) => g.id === s.projects[u.key])).flatMap((u) => u.rows);
+    const rest = units.filter((u) => !shown.has(s.projects[u.key])).flatMap((u) => u.rows);
     out.push(...rest.map(draw));
     return out;
   }
@@ -1188,11 +1193,11 @@ export class Spaces {
   }
 
   machineLoading(m) {
-    const layout = machines().find((k) => k.name === m)?.layout;
+    const layout = (this.frame?.machineList ?? machines()).find((k) => k.name === m)?.layout;
     return (
       layout === "loading" ||
       (!layout && this.machines.some((k) => k.name === m && k.state === "connected")) ||
-      spaces().some((s) => (s.machine ?? null) === m && !this.shown.has(s.id))
+      (this.frame?.spaceList ?? spaces()).some((s) => (s.machine ?? null) === m && !this.shown.has(s.id))
     );
   }
 
@@ -1303,13 +1308,10 @@ export class Spaces {
   // The branch and PR must describe the same checkout: the space's first
   // terminal, matching Herdr's space naming and worktree grouping semantics.
   checkoutStatus(w) {
-    const ps = panes();
-    const folder = spaceFolder(w, ps);
-    const tabs = new Set((w.tabs ?? []).map((tab) => tab.id));
-    const branch =
-      ps.find((pane) => tabs.has(pane.tab) && pane.cwd === folder)?.branch ??
-      this.git[prPlaceKey(w.machine, folder)]?.branch;
-    const status = this.prObserver.entries.get(prPlaceKey(w.machine, folder));
+    const { folder, branch: liveBranch } = this.frame?.checkouts.get(w.id) ?? indexCheckouts([w], panes()).bySpace.get(w.id);
+    const key = prPlaceKey(w.machine, folder);
+    const branch = liveBranch ?? this.git[key]?.branch;
+    const status = this.prObserver.entries.get(key);
     return status?.branch === branch ? status : null;
   }
 
@@ -1401,12 +1403,12 @@ export class Spaces {
 
   // Set by the hibernate mod while a space is asleep: { at, count }.
   sleeping(w) {
-    return shared("hibernate.sleeping")?.[w.id] ?? null;
+    return (this.frame?.sleeping ?? shared("hibernate.sleeping"))?.[w.id] ?? null;
   }
 
   // Ports listening in this space's checkout, published by the live-ports mod; listed in the hover card.
   ports(w) {
-    return shared("live-ports")?.bySpace?.[w.id] ?? [];
+    return (this.frame?.ports ?? shared("live-ports"))?.bySpace?.[w.id] ?? [];
   }
 
   // Under the name: the branch on the left; ahead/behind and the PR on the right.
@@ -1734,7 +1736,7 @@ export class Spaces {
       .when(Boolean(tree), (el) => el.pl(22).child(Icon("branch", 13).text_color(t.dim)))
       .when(!tree, (el) => el.child(this.avatar(w, t, g)))
       .child(
-        div().flex_1().min_w(0).truncate().tooltip(w.name).text_color(t.foreground).child(shownName(w, g)),
+        div().flex_1().min_w(0).truncate().tooltip(w.name).text_color(t.foreground).child(shownName(w, g, this.frame?.settings)),
       )
       .when(!tree && Boolean(g) && !g.linked, (el) => el.child(this.repoButtons(w, g, t)))
       .when((Boolean(tree) || !this.isMain(g)) && this.hasAgents(w, g) && (this.hovering === w.id || this.agentsHidden(w, g)), (el) =>
@@ -1800,13 +1802,13 @@ export class Spaces {
 
   avatar(w, t, g) {
     // A project's chosen emoji or letter tile wins over the automatic image.
-    const own = projectOf(w, g)?.icon;
+    const own = projectOf(w, g, this.frame?.settings)?.icon;
     if (own?.kind === "emoji" && own.emoji)
       return h_flex().size(18).flex_none().rounded(5).bg((AVATAR_COLORS[own.color] ?? t.raised) + "33").items_center().justify_center()
         .text_size(11).child(own.emoji);
     if (own?.kind === "letter")
       return h_flex().size(18).flex_none().rounded(5).bg(AVATAR_COLORS[own.color] ?? t.accent).items_center().justify_center()
-        .text_size(TEXT.avatar).font_bold().text_color("#ffffff").child([...shownName(w, g)][0]?.toUpperCase() ?? "?");
+        .text_size(TEXT.avatar).font_bold().text_color("#ffffff").child([...shownName(w, g, this.frame?.settings)][0]?.toUpperCase() ?? "?");
     const icon = g?.repo && (pickedIcon(w.machine, repoRoot(g)) ?? this.repoIcons[g.repo]);
     if (icon) return image(icon).size(18).flex_none().rounded(5);
     const color = (shared("space.colors") ?? {})[w.id] ?? "ansi6";
@@ -1863,13 +1865,28 @@ export class Spaces {
   }
 
   render() {
+    const spaceList = spaces();
+    const paneList = panes();
+    const groups = readGroups();
+    this.frame = {
+      spaceList, groups, machineList: machines(), checkouts: indexCheckouts(spaceList, paneList).bySpace,
+      settings: shared("projects.settings") ?? {}, sleeping: shared("hibernate.sleeping") ?? {}, ports: shared("live-ports") ?? {},
+    };
+    try {
+      return this.renderFrame(spaceList, paneList, groups);
+    } finally {
+      this.frame = null;
+    }
+  }
+
+  renderFrame(spaceList, paneList, groups) {
     const t = theme();
     const collapsed = (this.width ?? findNode(layout(), "sidebar")?.size?.px ?? Infinity) < 160;
-    this.agents.refresh();
+    this.agents.refresh(spaceList, paneList);
     const rows = this.grouped(t, collapsed);
-    this.scrollToActive();
+    this.scrollToActive(spaceList);
     // agent.next / agent.prev follow this list's space order, Agents panel or not.
-    setAgentOrder(this.agents.order(this.navOrder()));
+    setAgentOrder(this.agents.order(this.navOrder(groups)));
     return v_flex()
       .id("better-sidebar-root")
       .size_full()
