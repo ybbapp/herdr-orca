@@ -42,6 +42,7 @@ Modified files:
   a sub-agent kept as a pane shows only nested under its parent (not also
   as its own row), and clicking it focuses its pane instead of peeking.
   Agent tab labels reuse a pane snapshot and cache each tab's label within the render.
+  Agent space names and space group headings include their nested folder paths.
 - `git/pr-status.js`: finds each checkout's issue (git-config link, PR closing references,
   "Closes #N", or a branch number checked against GitHub) and carries it with the PRs.
 - `mod.json`: settings for this layout.

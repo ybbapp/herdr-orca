@@ -316,7 +316,9 @@ export class Spaces {
     this.reloadWhenVisible(cx, allMachines);
     this.retryFailedWrites();
     this.publishParents(sp, checkouts.bySpace);
-    this.publishOrder();
+    const groups = readGroups();
+    this.publishFolderPaths(sp, checkouts.bySpace, groups);
+    this.publishOrder(groups);
     if (this.settings.pull_request_status) {
       const places = sp.map((space) => {
         const { folder, branch, key } = checkouts.bySpace.get(space.id);
@@ -585,6 +587,36 @@ export class Spaces {
     setShared("better-sidebar.space-parents", parents);
   }
 
+  publishFolderPaths(spaceList, checkouts, { groups, projects }) {
+    const byMachine = new Map();
+    for (const group of groups) {
+      const machine = group.home ?? null;
+      if (!byMachine.has(machine)) byMachine.set(machine, new Map());
+      byMachine.get(machine).set(group.id, group);
+    }
+    const paths = Object.create(null);
+    for (const space of spaceList) {
+      const machineGroups = byMachine.get(space.machine ?? null);
+      if (!machineGroups) continue;
+      const unit = this.git[checkouts.get(space.id).key]?.repo ?? `space:${space.id}`;
+      const group = machineGroups.get(projects[unit]);
+      if (!group) continue;
+      const names = [group.name];
+      const seen = new Set([group.id]);
+      let parent = machineGroups.get(group.parent);
+      while (parent && !seen.has(parent.id)) {
+        seen.add(parent.id);
+        names.push(parent.name);
+        parent = machineGroups.get(parent.parent);
+      }
+      paths[space.id] = parent ? group.name : names.reverse().join("/");
+    }
+    const signature = JSON.stringify(paths);
+    if (signature === this.folderPathsText) return;
+    this.folderPathsText = signature;
+    setShared("better-sidebar.space-folder-paths", paths);
+  }
+
   // Space ids top to bottom as drawn: machines, your groups, repos with their
   // worktrees. Folded rows keep their spaces in place.
   navOrder(s = readGroups()) {
@@ -655,8 +687,8 @@ export class Spaces {
   }
 
   // Shares navOrder for better-sidebar.next-space / prev-space (views/space-nav.js).
-  publishOrder() {
-    const order = this.navOrder();
+  publishOrder(groups) {
+    const order = this.navOrder(groups);
     const text = JSON.stringify(order);
     if (!order.length || text === this.orderText) return;
     this.orderText = text;

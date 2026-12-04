@@ -88,15 +88,15 @@ export function namePrefix(...names) {
 }
 
 // How `sort` gathers agents: a group's key and heading. Null keeps priority's sections.
-function grouping(sort, tabName) {
-  if (sort === "grouped") return (a) => ({ id: `sp-${a.space}`, label: a.space_name || "" });
+function grouping(sort, tabName, spaceName) {
+  if (sort === "grouped") return (a) => ({ id: `sp-${a.space}`, label: spaceName(a) });
   if (sort === "parent") {
     const parents = shared("better-sidebar.space-parents") ?? {};
     return (a) => {
       const parent = parents[a.space];
       return parent
-        ? { id: `repo-${parent.key}`, label: parent.label }
-        : { id: `sp-${a.space}`, label: a.space_name || "" };
+        ? { id: `repo-${parent.key}`, label: spaceName(a, parent.label) }
+        : { id: `sp-${a.space}`, label: spaceName(a) };
     };
   }
   if (sort === "prefix")
@@ -147,16 +147,16 @@ export function agentLabel(spaceList = spaces(), paneList = panes()) {
 
 // A row reads "space · detail": the detail is a tab someone named or the agent's
 // own title, never an automatic tab number unless two rows would read the same.
-function agentDetails(list, label) {
+function agentDetails(list, label, spaceName) {
   const isNumber = (text) => /^\d+$/.test(text);
   const details = new Map(list.map((a) => [a.address, isNumber(label(a)) ? null : label(a)]));
   const seen = {};
   for (const a of list) {
-    const key = `${a.space_name}\u0000${details.get(a.address) ?? ""}`;
+    const key = `${spaceName(a)}\u0000${details.get(a.address) ?? ""}`;
     seen[key] = (seen[key] ?? 0) + 1;
   }
   for (const a of list) {
-    if (details.get(a.address) == null && seen[`${a.space_name}\u0000`] > 1)
+    if (details.get(a.address) == null && seen[`${spaceName(a)}\u0000`] > 1)
       details.set(a.address, label(a));
   }
   return details;
@@ -447,7 +447,12 @@ export class Agents {
     const unpinned = ordered.filter((a) => !this.pins.includes(a.address));
 
     const label = agentLabel();
-    const groupOf = grouping(sort.id, label);
+    const folderPaths = shared("better-sidebar.space-folder-paths") ?? {};
+    const spaceName = (agent, name = agent.space_name || "") => {
+      const path = folderPaths[agent.space];
+      return path && name ? `${path}/${name}` : name;
+    };
+    const groupOf = grouping(sort.id, label, spaceName);
     const rest = groupOf ? gatherGroups(unpinned, groupOf, sort.id) : unpinned;
     const list = [...pinned, ...rest];
     return {
@@ -459,7 +464,8 @@ export class Agents {
       shown: focused()?.agent,
       list,
       label,
-      details: agentDetails(list, label),
+      spaceName,
+      details: agentDetails(list, label, spaceName),
       groups: this.makeGroups(pinned, rest, groupOf, byPriority, urgency),
     };
   }
@@ -667,7 +673,7 @@ export class Agents {
     const label = view.label(a);
     const namesSpace = view.sort.id !== "grouped" || this.pins.includes(a.address);
     const name = namesSpace
-      ? a.space_name || label
+      ? view.spaceName(a, a.space_name || label)
       : (more ?? (/^\d+$/.test(label) ? a.program?.name || label : label));
     const idle = a.status === "idle" && !a.focused;
     return h_flex()
