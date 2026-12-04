@@ -126,11 +126,19 @@ export function icon(p, size, color) {
 }
 
 // What a row calls an agent: its tab's title, or failing that its own.
+// One panes() snapshot for every row: each call copies the whole pane list, and calling it
+// per row made a busy window's render run past its time limit ("interrupted").
 export function agentLabel() {
-  const tabs = spaces().flatMap((s) => s.tabs ?? []);
+  const tabs = new Map(spaces().flatMap((s) => s.tabs ?? []).map((t) => [t.id, t]));
+  const byTab = new Map();
+  for (const p of panes() ?? []) {
+    if (!p.terminal) continue;
+    if (!byTab.has(p.tab)) byTab.set(p.tab, []);
+    byTab.get(p.tab).push(p);
+  }
   return (a) => {
-    const tab = tabs.find((candidate) => candidate.id === a.tab);
-    return tab ? title(tab, lead(tab)) : a.title || a.program?.name || "";
+    const tab = tabs.get(a.tab);
+    return tab ? title(tab, lead(tab, byTab.get(tab.id) ?? [])) : a.title || a.program?.name || "";
   };
 }
 
