@@ -17,22 +17,32 @@ import {
   setAgentOrder,
   window,
   layout,
+  settings,
 } from "herdr";
 import { findNode, hasSpacesView } from "./find-node.js";
-import { TEXT, Icon, IconButton, GroupHeader, Menu, MenuLabel, MenuOption } from "./ui.js";
+import { SIZE, TEXT, Icon, IconButton, GroupHeader, Menu, MenuLabel, MenuOption } from "./ui.js";
+import { clampOffset, rowWindow, thumbGeometry } from "./row-window.js";
+import { renderBatch } from "./render-batch.js";
+import { agentTrees } from "./agent-tree.js";
+
+export const agentTreeForRender = renderBatch(() => {
+  const all = terminals();
+  return { all, tree: agentTrees(all) };
+});
 
 // The sidebar's rail goes by its width, not a flag: dragging its edge narrows it too.
-const narrow = () => (findNode(layout(), "sidebar")?.size?.px ?? Infinity) < 160;
+const narrow = (currentLayout) => (findNode(currentLayout, "sidebar")?.size?.px ?? Infinity) < 160;
 
 // To the rail (on macOS wide enough for the traffic lights), or back to the width it had.
 function toggleSidebar() {
   const width = findNode(layout(), "sidebar")?.size?.px;
-  if (!narrow()) setShared("sidebar.width", width);
+  const collapsed = (width ?? Infinity) < 160;
+  if (!collapsed) setShared("sidebar.width", width);
   // Mods edited before the rail went by width still read the flag.
-  setShared("sidebar.collapsed", !narrow());
+  setShared("sidebar.collapsed", !collapsed);
   run("layout.resize", {
     id: "sidebar",
-    px: narrow() ? (shared("sidebar.width") ?? 268) : window()?.platform === "macos" ? 76 : 44,
+    px: collapsed ? (shared("sidebar.width") ?? 268) : window()?.platform === "macos" ? 76 : 44,
   });
 }
 
@@ -229,6 +239,8 @@ export class Agents {
     this.sortOpen = false;
     this.sortFocus = cx.focus_handle();
     this.folded = new Set();
+    this.offset = 0;
+    this.viewport = 0;
     // Each agent's last state and when it changed (ms), kept across restarts.
     this.changed = JSON.parse(localStorage.getItem("changed") ?? "{}");
     this.pins = JSON.parse(localStorage.getItem("pins") ?? "[]");
@@ -332,18 +344,6 @@ export class Agents {
     else run("terminal.peek", { terminal: addr });
   }
 
-  // Live sub-agents of `addr`, depth first, each with the tree lines in front of it.
-  tree(all, addr, lead = []) {
-    const kids = all.filter((k) => k.parent === addr && k.state === "live");
-    return kids.flatMap((k, i) => {
-      const last = i === kids.length - 1;
-      return [
-        { t: k, lines: [...lead, last ? "└" : "├"] },
-        ...this.tree(all, k.address, [...lead, last ? "" : "│"]),
-      ];
-    });
-  }
-
   subRow(t, s, shown, compact) {
     const k = s.t;
     const st = kidStatus(k, this.listed);
@@ -392,13 +392,10 @@ export class Agents {
 
   render() {
     const t = theme();
-    const view = this.readView();
+    const currentLayout = layout();
+    const view = this.readView(narrow(currentLayout));
     // A spaces list in the layout owns agent order (views/spaces.js).
-    if (!hasSpacesView(layout())) setAgentOrder(view.list.map((a) => a.address));
-    const rows = view.collapsed
-      ? view.list.flatMap((a, i) => this.agentWithSubs(a, i, view, t))
-      : view.groups.flatMap((group, index) => this.groupRows(group, index, view, t));
-
+    if (!hasSpacesView(currentLayout)) setAgentOrder(view.list.map((a) => a.address));
     return v_flex()
       .size_full()
       .min_h(0)
@@ -408,25 +405,78 @@ export class Agents {
       .text_size(TEXT.body)
       .when(!view.collapsed, (el) => el.child(this.heading(view.sort, t)))
       .when(view.list.length === 0 && !view.collapsed, (el) => el.child(this.emptyMessage(t)))
-      .child(
-        v_flex()
-          .id("ag-list")
-          .flex_1()
-          .min_h(0)
-          .px(view.collapsed ? 0 : 8)
-          .overflow_y_scrollbar()
-          .mode("always")
-          .children(rows),
-      )
+      .child(this.renderList(view, t))
       .when(view.collapsed, (el) => el.child(this.expandRow(t)));
+  }
+
+  renderList(view, t) {
+    const rows = this.listRows(view, t);
+    const visible = rowWindow(rows, this.viewport, this.offset);
+    this.offset = visible.offset;
+    this.listHeight = visible.height;
+    const scrollbar = thumbGeometry(this.offset, this.listHeight, this.viewport);
+    return div()
+      .id("ag-list")
+      .flex_1()
+      .min_h(0)
+      .relative()
+      .overflow_hidden()
+      .on_size_change(({ height }, cx) => {
+        const viewport = height / (settings().zoom || 1);
+        if (viewport === this.viewport) return;
+        this.viewport = viewport;
+        cx.notify();
+      })
+      .on_scroll_wheel((event, cx) => this.scrollTo(this.offset - event.delta.y / (settings().zoom || 1), cx))
+      .when(Boolean(this.scrollDrag), (el) => el
+        .on_window_mouse_move((event, cx) => {
+          if (!this.scrollDrag || event.pressed_button !== "left") return this.endScrollDrag(cx);
+          const { y, scale, from } = this.scrollDrag;
+          this.scrollTo(from + (event.position.y - y) * scale, cx);
+        })
+        .on_window_mouse_up("left", (_event, cx) => this.endScrollDrag(cx)))
+      .child(v_flex().absolute().left(0).right(0).top(visible.top - this.offset)
+        .px(view.collapsed ? 0 : 8)
+        .children(rows.slice(visible.start, visible.end).map((row) => row.draw())))
+      .when(Boolean(scrollbar), (el) => el.child(this.scrollbar(scrollbar, t)));
+  }
+
+  scrollTo(offset, cx) {
+    const next = clampOffset(offset, this.listHeight, this.viewport);
+    if (next === this.offset) return;
+    this.offset = next;
+    this.hovered = null;
+    cx.notify();
+  }
+
+  endScrollDrag(cx) {
+    if (!this.scrollDrag) return;
+    this.scrollDrag = null;
+    cx.notify();
+  }
+
+  scrollbar({ size, top, scale }, t) {
+    return div().id("ag-scrollbar").absolute().right(2).top(0).bottom(0).w(8)
+      .on_mouse_down("left", (event, cx) => {
+        if (event.local_position == null) return;
+        const zoom = settings().zoom || 1;
+        const y = event.local_position.y / zoom;
+        if (y < top || y >= top + size) {
+          this.scrollTo(this.offset + (y < top ? -this.viewport : this.viewport), cx);
+          return;
+        }
+        this.scrollDrag = { y: event.position.y, from: this.offset, scale: scale / zoom };
+        cx.notify();
+      })
+      .child(div().absolute().right(0).top(top).w(6).h(size).rounded(3).bg(t.dim + "66"));
   }
 
   // ── What to show ──────────────────────────────────────────────────────────
 
   // Everything one render needs: the agents in order, in their groups.
-  readView() {
+  readView(collapsed) {
     const sort = sortOf();
-    const all = terminals();
+    const { all, tree } = agentTreeForRender("agents");
     const now = Date.now();
     const listedAgents = agents();
     this.listed = new Map(listedAgents.map((a) => [a.address, a.status]));
@@ -436,12 +486,12 @@ export class Agents {
     this.prunePins(all);
     // A sub-agent with a pane shows nested under its listed parent, not twice. The rail has no nesting.
     const parentOf = new Map(all.map((k) => [k.address, k.parent]));
-    const unordered = narrow()
+    const unordered = collapsed
       ? listedAgents
       : listedAgents.filter((a) => this.pins.includes(a.address) || !this.listed.has(parentOf.get(a.address)));
 
     const byPriority = sort.id === "priority";
-    const urgency = this.urgencies(unordered, all);
+    const urgency = this.urgencies(unordered, tree);
     const ordered = byPriority ? this.byUrgency(unordered, urgency) : unordered;
     const pinned = this.pins.map((p) => ordered.find((a) => a.address === p)).filter(Boolean);
     const unpinned = ordered.filter((a) => !this.pins.includes(a.address));
@@ -457,10 +507,10 @@ export class Agents {
     const list = [...pinned, ...rest];
     return {
       sort,
-      all,
+      tree,
       now,
       byPriority,
-      collapsed: narrow(),
+      collapsed,
       shown: focused()?.agent,
       list,
       label,
@@ -471,9 +521,9 @@ export class Agents {
   }
 
   // An agent's urgency is its own or its most urgent sub-agent's.
-  urgencies(list, all) {
+  urgencies(list, tree) {
     const kids = (a) =>
-      this.tree(all, a.address).map((s) => RANK[kidStatus(s.t, this.listed)] ?? 0);
+      tree(a.address).map((s) => RANK[kidStatus(s.t, this.listed)] ?? 0);
     return new Map(list.map((a) => [a.address, Math.max(this.rank(a), ...kids(a))]));
   }
 
@@ -547,11 +597,20 @@ export class Agents {
       );
   }
 
-  groupRows(group, index, view, t) {
-    const members = this.folded.has(group.id)
-      ? []
-      : group.members.flatMap((a, i) => this.agentWithSubs(a, i, view, t));
-    return [this.groupHeader(group, index, view, t), ...members];
+  listRows(view, t) {
+    if (view.collapsed) return view.list.map((agent, index) => ({ height: 26, draw: () => this.railRow(agent, index, t) }));
+    const rows = [];
+    for (const [index, group] of view.groups.entries()) {
+      rows.push({ height: SIZE.group + (index > 0 ? 4 : 0), draw: () => this.groupHeader(group, index, view, t) });
+      if (this.folded.has(group.id)) continue;
+      for (const agent of group.members) {
+        const subs = view.tree(agent.address);
+        rows.push({ height: 30, draw: () => this.agentRow(agent, subs, view, t) });
+        if (this.folded.has(agent.address)) continue;
+        for (const sub of subs) rows.push({ height: 26, draw: () => this.subRow(t, sub, view.shown, view.byPriority) });
+      }
+    }
+    return rows;
   }
 
   // Folded, a group's header also says its most urgent state.
@@ -572,14 +631,6 @@ export class Agents {
       action: showTop ? this.status(t, { status: top }, true) : null,
       onClick: (cx) => this.toggleFold(group.id, cx),
     });
-  }
-
-  agentWithSubs(a, i, view, t) {
-    if (view.collapsed) return [this.railRow(a, i, t)];
-    const subs = this.tree(view.all, a.address);
-    const row = this.agentRow(a, subs, view, t);
-    if (this.folded.has(a.address)) return [row];
-    return [row, ...subs.map((s) => this.subRow(t, s, view.shown, view.byPriority))];
   }
 
   railRow(a, i, t) {
@@ -630,7 +681,7 @@ export class Agents {
       .hover((s) => s.bg(t.hover))
       .on_hover((on, cx) => {
         if (on) this.hovered = a.address;
-        else if (hovered) this.hovered = null;
+        else if (this.hovered === a.address) this.hovered = null;
         cx.notify();
       })
       .on_click(() => run("pane.focus", { pane: a.pane }))

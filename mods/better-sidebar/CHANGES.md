@@ -5,6 +5,18 @@ This mod is Better Sidebar 3.0.0 from [munza/herdr-mods](https://github.com/munz
 
 Modified files:
 
+- `views/agents.js` and `views/row-window.js`: build only nearby Agents rows, with
+  overscan and a draggable scrollbar. Ordering, group folds and row controls remain available.
+- `views/spaces.js` and `views/render-panes.js`: reuse the existing Git check's pane snapshot
+  for checkout and tab-label rendering. Those fields refresh on that check's 250 ms cadence;
+  actions and other live sidebar data continue to use current state.
+- `views/render-batch.js` and `views/agent-tree.js`: share terminal data and the indexed
+  child tree between sidebar renders in the same JS turn. Keyboard actions still read current data directly.
+- `views/agent-tree.js`: index live child terminals once for inline Spaces agents and summaries.
+- `views/agents.js` reads the layout once per render. `views/spaces.js` reads the inline
+  agent switch and space colors once per render.
+- `views/spaces.js` and `git/checkouts.js`: reuse indexed checkout machine names in
+  Git polling and skip serializing navigation order when the cached array is unchanged.
 - `main.js`: registers the `card` and `groups` views.
 - `views/folders.js`: each machine keeps its own `data/folders.json` in its Herdr home; the window
   reads them and shows each folder under its machine, and an edit writes only that machine's file.

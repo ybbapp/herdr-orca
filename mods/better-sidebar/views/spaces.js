@@ -39,6 +39,7 @@ import * as folderData from "./folders.js";
 import * as groupUi from "./groups.js";
 import { createIntent, claimSpaces, fileClaimedSpaces, pruneIntents } from "./file-new-space.js";
 import { followKeys } from "./follow-key.js";
+import { sameRenderPanes } from "./render-panes.js";
 
 const CARD_DELAY_MS = 450;
 const CARD_CLOSE_MS = 250;
@@ -307,6 +308,8 @@ export class Spaces {
     this.updateColors(sp);
     for (const s of sp) if (!this.shown.has(s.id)) this.born[s.id] ??= now;
     const ps = panes();
+    const paneChanged = !sameRenderPanes(this.renderPanes, ps);
+    if (paneChanged) this.renderPanes = ps;
     const machineList = machines();
     const allMachines = this.allMachines(sp, machineList);
     this.trackFolderMachines(cx, allMachines);
@@ -329,7 +332,7 @@ export class Spaces {
     const due = this.due(now, ps, checkouts, machineList, cx);
     if (due.size) this.refreshGit(due, cx);
     this.askIcons(now, cx);
-    if (sp.some((s) => !this.shown.has(s.id))) cx.notify();
+    if (paneChanged || sp.some((s) => !this.shown.has(s.id))) cx.notify();
   }
 
   // A filed space whose folder changes (a cd into another repo, or out of Git) gets a new
@@ -384,12 +387,12 @@ export class Spaces {
   // a machine that is back, and repos in view whose fallback is due.
   due(now, paneList, { bySpace, spaceByTab }, machineList, cx) {
     const places = Object.create(null);
-    const used = new Set();
-    for (const [id, { folder, key }] of bySpace) {
+    const used = new Map();
+    for (const [id, { folder, key, machine }] of bySpace) {
       places[id] = key;
-      if (folder) used.add(key);
+      if (folder) used.set(key, machine);
     }
-    const due = new Set([...used].filter((key) => !(key in this.git)));
+    const due = new Set([...used.keys()].filter((key) => !(key in this.git)));
 
     this.addChangedBranches(due, now, bySpace);
     this.addRevisited(due, places, used);
@@ -425,7 +428,7 @@ export class Spaces {
       busy[pane.pane] = pane.status === "working" || !(pane.program?.shell || pane.program?.agent);
       if (this.busy[pane.pane] && !busy[pane.pane]) {
         const key = places[space.id];
-        this.sameRepo(key, used).forEach((k) => due.add(k));
+        this.sameRepo(key, used.keys()).forEach((k) => due.add(k));
       }
     }
     this.busy = busy;
@@ -437,7 +440,7 @@ export class Spaces {
       if (ready && this.ready[machine.name] === false) {
         // It may have edited its folder list while disconnected: read that once now.
         if (machine.name) reloadMachine(machine.name, cx);
-        for (const key of used) if (JSON.parse(key)[0] === machine.name) due.add(key);
+        for (const [key, host] of used) if (host === machine.name) due.add(key);
       }
       this.ready[machine.name] = ready;
     }
@@ -446,9 +449,9 @@ export class Spaces {
   addFallbacks(due, now, used) {
     if (!window().active) return;
     const every = duration(this.settings.git.retry_after, GIT_FALLBACK_MS);
-    for (const key of used) {
+    for (const [key, machine] of used) {
       const watched = this.git[key] || this.unsure.has(key);
-      const shown = !this.folded.has(JSON.parse(key)[0]);
+      const shown = !this.folded.has(machine);
       if (watched && shown && now - (this.checked[key] ?? 0) > every) due.add(key);
     }
   }
@@ -689,6 +692,8 @@ export class Spaces {
   // Shares navOrder for better-sidebar.next-space / prev-space (views/space-nav.js).
   publishOrder(groups) {
     const order = this.navOrder(groups);
+    if (order === this.lastPublishedOrder) return;
+    this.lastPublishedOrder = order;
     const text = JSON.stringify(order);
     if (!order.length || text === this.orderText) return;
     this.orderText = text;
@@ -991,7 +996,7 @@ export class Spaces {
   groupHeader(group, m, ids, folded, t) {
     const tag = `${group.id}@${m ?? "local"}`;
     const target = this.isTarget({ group: group.id, m });
-    const summary = folded && inlineAgents() ? this.agents.folderSummary(ids, t) : null;
+    const summary = folded && this.frame.inline ? this.agents.folderSummary(ids, t) : null;
     const hovered = this.hoverFolder === tag;
     const newSpace = () => this.newSpaceIn(group.id);
     const newFolder = newFolderButtonOf({ id: `group-new-in-${tag}`, machine: m, parent: group.id });
@@ -1285,7 +1290,7 @@ export class Spaces {
       .child(Icon(m ? "server" : "monitor", 13));
     if (collapsed) return head;
     const folded = this.folded.has(m);
-    const summary = folded && inlineAgents() ? this.agents.folderSummary(ids, t) : null;
+    const summary = folded && this.frame.inline ? this.agents.folderSummary(ids, t) : null;
     // Laid out like a folder header (chevron first), a step bolder; the dot is green while connected.
     const bar = h_flex()
       .id(`machine-${m ?? "local"}`)
@@ -1535,12 +1540,12 @@ export class Spaces {
   }
 
   foldedSummary(w, g) {
-    if (!inlineAgents() || !this.agentsHidden(w, g)) return null;
+    if (!this.frame.inline || !this.agentsHidden(w, g)) return null;
     return this.agents.summary(this.coveredSpaces(w, g), theme());
   }
 
   hasAgents(w, g) {
-    return inlineAgents() && this.coveredSpaces(w, g).some((id) => this.agents.has(id));
+    return (this.frame?.inline ?? inlineAgents()) && this.coveredSpaces(w, g).some((id) => this.agents.has(id));
   }
 
   toggleAgents(w, g, cx) {
@@ -1556,7 +1561,7 @@ export class Spaces {
 
   // The header's switch between agents in spaces and the Agents panel.
   agentsSwitch(t) {
-    const on = inlineAgents();
+    const on = this.frame.inline;
     return h_flex()
       .id("inline-agents")
       .h(26)
@@ -1606,7 +1611,7 @@ export class Spaces {
       })
       .on_hover((hovered, cx) => this.hoverRow(w, g, hovered, cx))
       .child(this.withDragging(row, w, i));
-    if (!inlineAgents() || this.agentsHidden(w, g) || !this.agents.has(w.id)) return wrap;
+    if (!this.frame.inline || this.agentsHidden(w, g) || !this.agents.has(w.id)) return wrap;
     // Agents line up with the space's name: past the avatar, or past a worktree's branch icon.
     return v_flex().id(`space-block-${w.id}`).flex_none().pb(2)
       .child(wrap)
@@ -1843,7 +1848,7 @@ export class Spaces {
         .text_size(TEXT.avatar).font_bold().text_color("#ffffff").child([...shownName(w, g, this.frame?.settings)][0]?.toUpperCase() ?? "?");
     const icon = g?.repo && (pickedIcon(w.machine, repoRoot(g)) ?? this.repoIcons[g.repo]);
     if (icon) return image(icon).size(18).flex_none().rounded(5);
-    const color = (shared("space.colors") ?? {})[w.id] ?? "ansi6";
+    const color = this.frame.colors[w.id] ?? "ansi6";
     const fill = color.startsWith("#") ? color : (AVATAR_COLORS[color] ?? t[color]);
     return h_flex()
       .size(18)
@@ -1898,11 +1903,12 @@ export class Spaces {
 
   render() {
     const spaceList = spaces();
-    const paneList = panes();
+    const paneList = this.renderPanes ?? (this.renderPanes = panes());
     const groups = readGroups();
     this.frame = {
       spaceList, groups, machineList: machines(), checkouts: indexCheckouts(spaceList, paneList).bySpace,
       settings: shared("projects.settings") ?? {}, sleeping: shared("hibernate.sleeping") ?? {}, ports: shared("live-ports") ?? {},
+      inline: inlineAgents(), colors: shared("space.colors") ?? {},
     };
     try {
       return this.renderFrame(spaceList, paneList, groups);

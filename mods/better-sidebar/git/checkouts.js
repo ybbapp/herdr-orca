@@ -33,7 +33,8 @@ export function indexCheckouts(spaceList, paneList) {
     const pane = first.get(space.id);
     const folder = pane?.cwd || space.folder;
     const branch = (pane ?? firstWithoutFolder.get(space.id))?.branch;
-    bySpace.set(space.id, { folder, branch, key: JSON.stringify([space.machine ?? null, folder]) });
+    const machine = space.machine ?? null;
+    bySpace.set(space.id, { folder, branch, machine, key: JSON.stringify([machine, folder]) });
   }
   return { bySpace, spaceByTab };
 }

@@ -4,7 +4,8 @@ import { div } from "gpui-kit";
 import { h_flex } from "gpui-base";
 import { agents, terminals, focused, spaces, run, shared, setShared } from "herdr";
 import { TEXT, Icon } from "./ui.js";
-import { RANK, kidStatus, duration, icon, agentLabel, statusMark } from "./agents.js";
+import { RANK, kidStatus, duration, icon, agentLabel, statusMark, agentTreeForRender } from "./agents.js";
+import { agentTrees } from "./agent-tree.js";
 
 // Spaces drawing agents inline; the footer and the spaces header read and set it.
 export const INLINE_KEY = "better-sidebar.inline-agents";
@@ -13,38 +14,20 @@ export const inlineAgents = () => shared(INLINE_KEY) ?? true;
 const urgent = (statuses) => statuses.reduce((m, s) => ((RANK[s] ?? 0) > (RANK[m] ?? 0) ? s : m), null);
 
 // Everything one render needs: top-level agents per space and every live terminal.
-export function readAgents() {
+export function readAgents(view) {
   const listed = agents();
-  const all = terminals();
+  const snapshot = view ? agentTreeForRender(view) : null;
+  const all = snapshot?.all ?? terminals();
   const status = new Map(listed.map((a) => [a.address, a.status]));
   const parentOf = new Map(all.map((k) => [k.address, k.parent]));
   const bySpace = new Map();
-  const children = new Map();
-  for (const terminal of all) {
-    if (terminal.state !== "live") continue;
-    if (!children.has(terminal.parent)) children.set(terminal.parent, []);
-    children.get(terminal.parent).push(terminal);
-  }
-  const trees = new Map();
-  const tree = (address) => {
-    if (!trees.has(address)) trees.set(address, subTree(children, address));
-    return trees.get(address);
-  };
+  const tree = snapshot?.tree ?? agentTrees(all);
   // A sub-agent kept as a pane shows under its parent, not as its own agent.
   for (const a of listed) {
     if (status.has(parentOf.get(a.address))) continue;
     bySpace.set(a.space, [...(bySpace.get(a.space) ?? []), a]);
   }
   return { listed, status, bySpace, tree, paneOf: new Map(listed.map((a) => [a.address, a.pane])) };
-}
-
-// Live sub-agents of `addr`, depth first, each with the tree lines in front of it.
-function subTree(children, addr, lead = []) {
-  const kids = children.get(addr) ?? [];
-  return kids.flatMap((k, i) => {
-    const last = i === kids.length - 1;
-    return [{ t: k, lines: [...lead, last ? "└" : "├"] }, ...subTree(children, k.address, [...lead, last ? "" : "│"])];
-  });
 }
 
 // Counts for a set of spaces: agents, sub-agents, how many need you, the most urgent state.
@@ -93,7 +76,7 @@ export class SpaceAgents {
 
   // Read once per render; done and idle count as one state for the elapsed time.
   refresh(spaceList, paneList) {
-    this.view = readAgents();
+    this.view = readAgents("spaces");
     if (!this.changed || typeof this.changed !== "object" || Array.isArray(this.changed)) this.changed = {};
     this.shown = focused()?.agent;
     this.label = agentLabel(spaceList, paneList);

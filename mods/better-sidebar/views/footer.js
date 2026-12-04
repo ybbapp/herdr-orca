@@ -37,7 +37,7 @@ export class Footer {
 
   // "6 agents · 3 need you" while agents show in spaces; the orange part goes to the first.
   summary(t) {
-    const view = readAgents();
+    const view = readAgents("footer");
     const { count, blocked } = tally(view, allSpaceIds());
     if (!count) return div();
     return h_flex().flex_none().gap(4).items_center().pr(4).text_size(11.5).text_color(t.dim)
