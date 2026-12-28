@@ -1,13 +1,15 @@
+import { previewPage } from "./react-preview.js";
+import { previewMdx } from "./mdx.js";
 // A file in its own tab, opened by panel.js with props { role: "viewer", file (absolute), on }.
 // Markdown renders formatted (Source toggles to text); other files show as read-only code.
 import { div } from "gpui-kit";
 import { v_flex, h_flex, Editor, EditorState, TextView } from "gpui-base";
-import { props, readTextFile, watchFolder, theme, settings, focused, spaces } from "herdr";
+import { exec, writeTextFile, notify, props, readTextFile, watchFolder, theme, settings, focused, spaces, panes, run } from "herdr";
 import { openFile } from "./tabs.js";
 import { syntaxColors, languageFor } from "./syntax.js";
 
 const LIMIT = 400000;
-const isMarkdown = path => /\.(md|markdown|mdx)$/i.test(path ?? "");
+const isMarkdown = path => /\.(md|markdown|mdx3?)$/i.test(path ?? "");
 const dirname = path => path.slice(0, path.lastIndexOf("/")) || "/";
 
 // A relative or absolute link, resolved against the current file's folder.
@@ -23,15 +25,50 @@ function resolve(file, href) {
   return "/" + parts.join("/");
 }
 
+// A synced pane can be local on its creator and remote on each other display.
+// Tab IDs keep their suffix across machines, while host aliases are client-local.
+function viewerHost(p) {
+  if (p.explicitHost) return p.on ?? null;
+  if (p.sourceTab) {
+    const owner = spaces().find(s => s.tabs.some(t => t.id.split("/").pop() === p.sourceTab));
+    if (!owner) throw Error("Source tab unavailable");
+    return owner.machine ?? null;
+  }
+  return p.on ?? null;
+}
+
 // A plain class: main.js (the View) owns it and forwards init, render and close.
 export default class Viewer {
   init(_props, cx) {
     const p = props() ?? {};
-    this.on = p.on ?? null;
+    this.handle = cx.focus_handle();
+    if (this.activePane()) this.handle.focus();
+    try { this.on = viewerHost(p); }
+    catch (err) { this.error = err.message; return; }
     this.file = p.file; this.source = false;
     if (!this.file) { this.error = "No file to show"; return; }
     this.load(cx);
     this.watch(cx);
+  }
+
+  activePane() {
+    const id = focused()?.pane;
+    return id && panes().find(p => p.pane === id && p.mod === "files-open-with");
+  }
+
+  key(e, cx) {
+    if (e.keystroke !== "ctrl-d" && e.keystroke !== "ctrl-c") return;
+    const pane = this.activePane();
+    if (!pane) return;
+    cx.stop_propagation();
+    if (e.is_held || this.closed) return;
+    if (e.keystroke === "ctrl-c") {
+      const markdown = isMarkdown(this.file) && !this.source;
+      const range = !markdown && this.code?.selected_range();
+      const text = markdown ? this.selection : range && this.text.slice(range.start, range.end);
+      if (text) return cx.write_to_clipboard(text);
+    }
+    run("pane.close", { pane: pane.pane });
   }
 
   load(cx) {
@@ -47,7 +84,18 @@ export default class Viewer {
         const syntax = await syntaxColors();
         if (this.closed || this.file !== file) return;
         this.code?.release();
+        this.selection = null;
         this.text = text; this.error = null;
+        this.truncated = raw.length > LIMIT;
+        this.preview = text;
+        this.previewError = null;
+        if (/\.mdx3?$/i.test(file)) {
+          try { this.preview = previewMdx(text); }
+          catch (err) {
+            this.previewError = String(err.message ?? err);
+            this.source = true;
+          }
+        }
         this.code = EditorState.new({ language: languageFor(file), readonly: true, value: text,
           font_family: settings().font_family, font_size: 12,
           syntax });
@@ -86,8 +134,38 @@ export default class Viewer {
     if (!this.code) return div().p(16).text_color(t.dim).child(this.error || "Loading file…");
     if (!isMarkdown(this.file) || this.source) return Editor.new(this.code).flex_1().min_h(0);
     return v_flex().id(`fow-md-${this.file}`).flex_1().min_h(0).overflow_y_scrollbar().px(24).py(16)
-      .child(TextView.markdown(`fow-md-view-${this.file}`, this.text).selectable(true).scrollable(false).w_full()
+      .child(TextView.markdown(`fow-md-view-${this.file}`, this.preview).selectable(true).on_selection_change(s => { this.selection = s?.text; }).scrollable(false).w_full()
         .text_size(14).text_color(t.foreground).on_link_click((url, cx) => this.followLink(url, cx)));
+  }
+
+  openReact(cx) {
+    if (this.launching) return;
+    const source = this.text;
+    this.launching = true;
+    cx.spawn(async cx => {
+      let dir;
+      try {
+        const tmp = await exec("mktemp", ["-d", "/tmp/herdr-mdx.XXXXXXXXXXXX"]);
+        if (tmp.code || !/^\/tmp\/herdr-mdx\.[a-zA-Z0-9]+$/.test(tmp.stdout.trim()))
+          throw Error("Cannot create preview folder");
+        dir = tmp.stdout.trim();
+        const file = dir + "/preview.html";
+        const nonce = await exec("openssl", ["rand", "-hex", "16"]);
+        if (nonce.code || !/^[0-9a-f]{32}$/.test(nonce.stdout.trim())) throw Error("Cannot create preview nonce");
+        await writeTextFile(file, previewPage(source, nonce.stdout.trim()), null);
+        // Let the browser read its private snapshot, even if this pane closes.
+        const result = await exec("sh", ["-c",
+          'open "$1" || exit 1; (sleep 60; rm -f "$1"; rmdir "$2") </dev/null >/dev/null 2>&1 &',
+          "mdx-preview", file, dir]);
+        if (result.code) throw Error("Cannot open browser");
+      } catch (err) {
+        notify({ title: "React preview", body: String(err.message ?? err), level: "error" });
+        if (dir) await exec("sh", ["-c", 'rm -f "$1/preview.html"; rmdir "$1"', "cleanup", dir]).catch(() => {});
+      } finally {
+        this.launching = false;
+        if (!this.closed) cx.notify();
+      }
+    });
   }
 
   button(id, label, t, action) {
@@ -98,16 +176,24 @@ export default class Viewer {
 
   render(_cx) {
     const t = theme();
-    return v_flex().id("fow-viewer").size_full().min_h(0).bg(t.background).text_color(t.foreground).text_size(13)
+    return v_flex().id("fow-viewer").track_focus(this.handle)
+      .on_key_down((e, cx) => this.key(e, cx))
+      .size_full().min_h(0).bg(t.background).text_color(t.foreground).text_size(13)
       .child(h_flex().h(36).flex_none().px(10).gap(6).items_center().border_b(1).border_color(t.border)
         .child(div().flex_1().min_w(0).truncate().text_size(12).text_color(t.dim).child(this.file ?? ""))
-        .when(isMarkdown(this.file) && Boolean(this.code), el => el.child(this.button("fow-mode", this.source ? "Preview" : "Source", t,
-          cx => { this.source = !this.source; cx.notify(); }))))
+        .when(Boolean(this.code) && !this.truncated && /\.mdx3?$/i.test(this.file), el =>
+          el.child(this.button("fow-react", "Run React ↗", t, cx => this.openReact(cx))
+            .tooltip("Run trusted MDX JavaScript in your browser · dependencies from esm.sh")))
+        .when(Boolean(this.previewError), el => el.child(div().text_size(11).text_color(t.muted)
+          .tooltip(this.previewError).child("MDX · Source only")))
+        .when(!this.previewError && isMarkdown(this.file) && Boolean(this.code), el => el.child(this.button("fow-mode", this.source ? "Preview" : "Source", t,
+          cx => { this.selection = null; this.source = !this.source; cx.notify(); }))))
       .child(this.body(t));
   }
 
   close() {
     this.closed = true;
+    this.handle?.release();
     this.code?.release(); this.code = null;
   }
 }

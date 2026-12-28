@@ -1,0 +1,145 @@
+#!/usr/bin/env python3
+"""Open a file beside a Herdr terminal."""
+import argparse
+import fcntl
+import hashlib
+import json
+import os
+from pathlib import Path
+import posixpath
+import shutil
+import subprocess
+import sys
+
+NATIVE = "files-open-with"
+MARKDOWN = ("md", "markdown", "mdx", "mdx3")
+
+
+def run(name, *args):
+    exe = shutil.which(name) or str(Path.home() / ".local/bin" / name)
+    return subprocess.check_output([exe, *args], text=True)
+
+
+def viewers():
+    home = Path(os.environ.get("HERDR_APP_HOME") or Path.home() / ".config/herdr-app")
+    config = home / "mods/remote-file/mod.json"
+    data = json.loads(config.read_text())["settings"]["viewers"]
+    for ext in (*MARKDOWN, "json", "jsonc"):
+        if ext not in data or (ext in MARKDOWN and data[ext] == ["glow", "-p", "{path}"]):
+            data[ext] = NATIVE
+    return data
+
+
+def source(pane):
+    terminals = {t["pane"]: (t["terminal"], s.get("machine") or None, tab["id"].split("/")[-1])
+                 for s in json.loads(run("herdr-app", "ls"))["spaces"]
+                 for tab in s["tabs"] for t in tab["terminals"] if t.get("pane")}
+    if pane:
+        if pane not in terminals:
+            raise ValueError("Unknown terminal pane. Check herdr-app ls")
+        return pane, *terminals[pane][1:]
+    tid = os.getenv("HC_TERMINAL_ID")
+    if not tid:
+        pane = json.loads(run("herdr-app", "status"))["focused_pane"]
+        if pane in terminals:
+            return pane, *terminals[pane][1:]
+    else:
+        for key, (address, machine, tab) in terminals.items():
+            if address == tid:
+                return key, machine, tab
+        # A shared agent daemon can inherit a stale terminal ID.
+        candidates = {t["address"] for t in json.loads(run("hc", "ls"))["terminals"]
+                      if t.get("state") == "live" and t.get("status") == "working"
+                      and t.get("cwd") == os.getcwd()}
+        matches = [key for key, (address, machine, tab) in terminals.items()
+                   if not machine and address in candidates]
+        if len(matches) == 1:
+            return matches[0], *terminals[matches[0]][1:]
+    raise ValueError("Cannot identify your terminal. Use herdr-app ls and --pane ID")
+
+
+def split(args, config):
+    pane, machine, tab = source(args.pane)
+    host = args.on if args.on is not None else machine
+    if host == "local":
+        host = None
+    path = args.file
+    if host:
+        if not posixpath.isabs(path):
+            raise ValueError("Use an absolute path for remote files")
+    else:
+        path = os.path.abspath(os.path.expanduser(path))
+        if not os.path.isfile(path) or not os.access(path, os.R_OK):
+            raise ValueError("Cannot read " + path)
+    ext = posixpath.splitext(path)[1][1:].lower()
+    viewer = config.get(ext, config.get("*", NATIVE) if host else NATIVE)
+    if viewer is None:
+        raise ValueError("Viewer disabled for ." + ext)
+    request = {"direction": "right", "pane": pane}
+    if viewer == NATIVE:
+        request.update(mod=NATIVE, props={"role": "viewer", "file": path, "on": host})
+        if host == machine:
+            request["props"]["sourceTab"] = tab
+        else:
+            request["props"]["explicitHost"] = True
+    elif isinstance(viewer, list) and viewer and "{path}" in viewer:
+        if host != machine:
+            raise ValueError("CLI viewers require a pane on the file host. Specify --pane ID")
+        request["argv"] = [s.replace("{line}", "1").replace("{column}", "1").replace("{path}", path)
+                           for s in viewer]
+    else:
+        raise ValueError("Invalid viewer in remote-file/mod.json")
+    return request
+
+
+def open_column(request, dry_run):
+    # Herdr ls omits mod panes. Track only panes created for this source.
+    root = Path.home() / ".cache/herdr-open"
+    root.mkdir(mode=0o700, parents=True, exist_ok=True)
+    key = hashlib.sha256(request["pane"].encode()).hexdigest()
+    with (root / key).open("a+") as cache:
+        fcntl.flock(cache, fcntl.LOCK_EX)
+        cache.seek(0)
+        stack = cache.read().splitlines()
+        while True:
+            target = dict(request, pane=stack[-1], direction="down") if stack else request
+            payload = json.dumps(target, ensure_ascii=False)
+            if dry_run:
+                return payload
+            exe = shutil.which("herdr-app") or str(Path.home() / ".local/bin/herdr-app")
+            result = subprocess.run([exe, "do", "pane.split", payload], text=True, capture_output=True)
+            if result.returncode:
+                message = (result.stderr or result.stdout).strip()
+                if stack and json.loads(message).get("error") == 'no pane "' + stack[-1] + '"':
+                    stack.pop()
+                    continue
+                raise ValueError(message)
+            stack.append(json.loads(result.stdout)["pane"])
+            cache.seek(0)
+            cache.truncate()
+            cache.write("\n".join(stack) + "\n")
+            return result.stdout.strip()
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, epilog=
+        "Examples: herdr-open README.md | herdr-open --on elo /tmp/report.mdx")
+    parser.add_argument("file", nargs="?")
+    parser.add_argument("--on", help="file host (default: pane host, local for this computer)")
+    parser.add_argument("--pane", help="source terminal pane from herdr-app ls")
+    parser.add_argument("--list", action="store_true", help="show extension rules (* is remote fallback)")
+    parser.add_argument("--dry-run", action="store_true", help="print the split without opening it")
+    args = parser.parse_args()
+    if args.list:
+        print(json.dumps(viewers(), ensure_ascii=False, indent=2))
+        return
+    if not args.file:
+        parser.error("provide a file or --list")
+    print(open_column(split(args, viewers()), args.dry_run))
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (ValueError, OSError, subprocess.CalledProcessError, KeyError) as error:
+        sys.exit("herdr-open: " + str(error))
