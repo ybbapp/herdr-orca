@@ -53,7 +53,7 @@ export function sidebarGrip(view, t) {
         view.drag = null;
         // A fold restores the width before the gesture, not the last small step.
         if (d) {
-          const target = releaseWidth(d.px);
+          const target = releaseWidth(d.px, d.start, shared("sidebar.width"));
           const folded = target === RAIL_WIDTH;
           if (d.px !== d.start || target !== d.start)
             remember(folded ? d.start : target, folded);

@@ -4,17 +4,19 @@ import { h_flex } from "gpui-base";
 import { theme, run, props, layout, nextCommand, checking, shared, setShared } from "herdr";
 import { findNode } from "./find-node.js";
 import { IconButton } from "./ui.js";
+import { toggleSidebar } from "./sidebar-grip.js";
 import { stepSpace, stepAgent } from "./space-nav.js";
 import { TAB_KEY, normalizeTab, nextTab } from "./sidebar-tabs.js";
 
 export class PanelToggle {
   init(_props, cx) {
     if (checking()) return;
-    cx.spawn(async () => {
+    cx.spawn(async (cx) => {
       // This copy beside the tab bar stays shown, so it takes the space keys even with the sidebar hidden.
       for (;;) {
         const c = await nextCommand();
         if (c === "toggle-panel") this.toggle();
+        else if (c === "toggle-compact") toggleSidebar(null, cx);
         else if (c === "toggle-agents") {
           setShared(TAB_KEY, nextTab(shared(TAB_KEY)));
           const old = findNode(layout(), "agents");

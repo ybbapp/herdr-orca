@@ -45,48 +45,69 @@ export function folderKey(path, byName) {
   return name || path;
 }
 
-// A section's members, in order, as rows: a folder with two or more members becomes one
-// entry at its first (newest) member's place; the rest stay single agents.
-// `byName` groups `alpha/杂活` with `beta/杂活`; off, the whole path has to match.
-export function folderEntries(members, sectionId, folderPaths, since, folds, byName = false) {
-  const byPath = new Map();
-  const fullPaths = new Map();
-  for (const a of members) {
-    const full = folderPaths?.[a.space];
-    if (!full) continue;
-    const path = folderKey(full, byName);
-    if (!byPath.has(path)) {
-      byPath.set(path, []);
-      fullPaths.set(path, []);
-    }
-    byPath.get(path).push(a);
-    const paths = fullPaths.get(path);
-    if (!paths.includes(full)) paths.push(full);
+// Build a path trie per status section. Each node owns direct rows and child
+// folders in first-seen order. Its members include descendants even when folded.
+export function folderEntries(members, sectionId, folderPaths, since, folds, byName = false, keepSingle = false) {
+  const paths = new Set(members.map(a => folderPaths?.[a.space]).filter(Boolean));
+  const names = new Map();
+  for (const path of paths) {
+    const leaf = folderKey(path, true);
+    names.set(leaf, (names.get(leaf) ?? 0) + 1);
   }
-  const entries = [];
-  const placed = new Set();
-  for (const a of members) {
-    const full = folderPaths?.[a.space];
-    const path = full ? folderKey(full, byName) : null;
-    const group = path ? byPath.get(path) : null;
-    if (!group || group.length < 2) {
-      entries.push({ kind: "agent", agent: a, since: since(a) });
-      continue;
+  // Preserve explicit cross-project name groups, e.g. alpha/docs + beta/docs.
+  // Otherwise keep the hierarchy, including parents with no direct agents.
+  const routes = new Map();
+  for (const path of paths) {
+    const parts = path.split("/").filter(Boolean);
+    let start = 0;
+    if (byName) {
+      let prefix = "";
+      for (let i = 0; i < parts.length; i++) {
+        prefix = prefix ? prefix + "/" + parts[i] : parts[i];
+        if (paths.has(prefix)) {
+          if (names.get(parts[i]) > 1) start = i;
+          break;
+        }
+      }
     }
-    if (placed.has(path)) continue;
-    placed.add(path);
-    entries.push({
-      kind: "folder",
-      key: foldKey(sectionId, path),
-      path,
-      paths: fullPaths.get(path),
-      byName: Boolean(byName),
-      members: group,
-      since: Math.max(...group.map(since)),
-      folded: isFolded(folds, sectionId, path),
-    });
+    routes.set(path, parts.slice(start));
   }
-  return entries;
+
+  const root = { children: new Map(), rows: [] };
+  for (const agent of members) {
+    const full = folderPaths?.[agent.space];
+    const at = since(agent);
+    let node = root;
+    for (const label of routes.get(full) ?? []) {
+      let child = node.children.get(label);
+      if (!child) {
+        const path = node.path ? node.path + "/" + label : label;
+        const key = foldKey(sectionId, path);
+        child = {
+          kind: "folder", path, label, key, byName: byName && node === root,
+          children: new Map(), rows: [], members: [], paths: new Set(), since: at,
+          folded: folds?.[key] ?? (node === root && defaultFolded(sectionId)),
+        };
+        node.children.set(label, child);
+        node.rows.push(child);
+      }
+      child.members.push(agent);
+      child.paths.add(full);
+      child.since = Math.max(child.since, at);
+      node = child;
+    }
+    node.rows.push({ kind: "agent", agent, since: at });
+  }
+  function finish(node) {
+    if (node.kind === "agent") return node;
+    node.paths = [...node.paths];
+    node.rows = node.rows.map(finish);
+    delete node.children;
+    return node;
+  }
+  return root.rows.map(node => !keepSingle && node.members?.length === 1
+    ? { kind: "agent", agent: node.members[0], since: node.since }
+    : finish(node));
 }
 
 // The agents in the order the entries show them, folded ones included.
@@ -168,6 +189,9 @@ export function stripFolder(name, path, tag = null) {
   if (typeof name !== "string" || !path || !name.startsWith(`${path}/`)) return name;
   const space = name.slice(path.length + 1);
   if (!tag || path === tag) return space;
-  const prefix = path.slice(0, -tag.length).replace(/\/$/, "");
-  return [prefix, space].filter(Boolean).join("/");
+  const parts = path.split("/");
+  const index = parts.indexOf(tag);
+  if (index < 0) return name;
+  parts.splice(index, 1);
+  return [...parts, space].join("/");
 }

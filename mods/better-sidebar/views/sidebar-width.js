@@ -2,7 +2,13 @@ export const RAIL_WIDTH = 76;
 export const expandedWidth = px => Number.isFinite(px) ? Math.max(200, Math.min(480, Math.round(px))) : 268;
 export const dragWidth = (drag, event, zoom) =>
   Math.max(RAIL_WIDTH, Math.min(480, Math.round(drag.start + (event.position.x - drag.x) / zoom)));
-export const releaseWidth = px => px < 160 ? RAIL_WIDTH : expandedWidth(px);
+export function releaseWidth(px, start, saved) {
+  const opening = start === RAIL_WIDTH;
+  if (px < (opening ? 118 : 160)) return RAIL_WIDTH;
+  const target = expandedWidth(saved);
+  if ((opening && px < 200) || (px !== start && Math.abs(px - target) <= 10)) return target;
+  return expandedWidth(px);
+}
 export const progress = (px, from, to) => Math.max(0, Math.min(1, (px - from) / (to - from)));
 export const tween = (start, end, ms) => Math.round(end + (start - end) * (1 - progress(ms, 0, 160)) ** 3);
 

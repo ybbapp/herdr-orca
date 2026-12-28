@@ -9,6 +9,7 @@
     "cmd-shift-n": "mod.open:new-project"
   },
   "layout:orca": {
+    "cmd-s": "better-sidebar.toggle-compact",
     "cmd-n": "my-tabs.new-space",
     "ctrl-4": "better-sidebar.toggle-agents",
     "cmd-shift-b": "better-sidebar.toggle-panel",

@@ -85,9 +85,24 @@ export const agentTreeForRender = renderBatch(() => {
   const raw = terminals().map(t => names?.[t.address] ? { ...t, name: names[t.address] } : t);
   const paneOf = new Map(panes().filter(p => p.terminal).map(p => [p.terminal, p.pane]));
   const shown = new Set(paneOf.keys());
-  const all = applyAdopted(raw, shared(ADOPT_KEY), shown);
-  return { all, tree: agentTrees(all), names, paneOf };
+  const adopted = shared(ADOPT_KEY);
+  const all = applyAdopted(raw, adopted, shown);
+  const missing = new Map();
+  const live = new Set(raw.filter(t => t.state === "live").map(t => t.address));
+  for (const [child, parent] of Object.entries(adopted ?? {})) {
+    if (!live.has(parent) || live.has(child) || shown.has(child)) continue;
+    if (!missing.has(parent)) missing.set(parent, []);
+    missing.get(parent).push(child);
+  }
+  return { all, tree: agentTrees(all), names, paneOf, missing };
 });
+
+// Missing links are informational only. Never focus them or count them as live.
+export function missingBadge(t, addresses) {
+  return div().flex_none().rounded(4).px(4).bg(t.raised).text_size(10).text_color(t.muted)
+    .tooltip("Linked sessions unavailable\n" + addresses.join("\n"))
+    .child("Offline · " + addresses.length);
+}
 
 // The sidebar's rail goes by its width, not a flag: dragging its edge narrows it too.
 const narrow = (currentLayout) => (findNode(currentLayout, "sidebar")?.size?.px ?? Infinity) < 160;
@@ -588,9 +603,8 @@ export class Agents {
   // ── What to show ──────────────────────────────────────────────────────────
 
   // Everything one render needs: the agents in order, in their groups.
-  readView(collapsed, live) {
-    const sort = sortOf();
-    const { all, tree, names } = live ?? agentTreeForRender("agents");
+  prepareActivity(live) {
+    const { all, tree, names, missing } = live ?? agentTreeForRender("agents");
     const now = Date.now();
     this.now = now;
     const listedAgents = live?.listed ?? agents();
@@ -601,6 +615,14 @@ export class Agents {
     this.tabChangedAt = tabChangedAt;
     this.track(listedAgents, now, tabChangedAt);
     this.hold(listedAgents);
+    this.tree = tree;
+    this.missing = missing;
+    return { all, tree, names, now, listedAgents };
+  }
+
+  readView(collapsed, live) {
+    const sort = sortOf();
+    const { all, tree, names, now, listedAgents } = this.prepareActivity(live);
     this.prunePins(all);
     const byAddress = live?.byAddress ?? new Map(all.map((terminal) => [terminal.address, terminal]));
     const topLevel = live?.topLevel ?? topLevelAgents(listedAgents, this.listed, byAddress);
@@ -650,13 +672,16 @@ export class Agents {
           this.folderFolds,
           groupsFolderNames(),
         );
-        for (const entry of foldedEntries) {
-          if (entry.kind !== "folder") continue;
-          const tag = entry.byName ? entry.path : null;
-          const folderOf = (a) => (entry.byName ? (folderPaths[a.space] ?? entry.path) : entry.path);
-          entry.workspaceEntries = groupWorkspacesAtEnd(workspaceEntries(entry.members, (a) => labelFor(a, folderOf(a), tag)));
+        const prepare = entry => {
+          if (entry.kind !== "folder") return;
+          entry.rows.forEach(prepare);
+          const label = a => entry.byName
+            ? labelFor(a, folderPaths[a.space], entry.path)
+            : labelFor(a, entry.path);
+          entry.workspaceEntries = groupWorkspacesAtEnd(gatherSectionEntries(entry.rows, label));
           entry.members = workspaceAgents(entry.workspaceEntries);
-        }
+        };
+        foldedEntries.forEach(prepare);
         group.entries = gatherSectionEntries(foldedEntries, (a) => labelFor(a));
       }
     } else if (!collapsed) {
@@ -805,27 +830,28 @@ export class Agents {
       };
       // Same workspace, same prefix: gather those rows under one workspace line,
       // so each row keeps only the part that tells it apart.
-      const drawEntries = (entries, folderOf, tag, keyPrefix) => {
+      const drawEntries = (entries, folderOf, tag, keyPrefix, depth = 0) => {
+        const inset = Math.min(64, Math.max(0, depth - 1) * 16);
         let previousExpanded = false;
         for (const [i, entry] of entries.entries()) {
           const topGap = i > 0 && (entry.kind !== "agent" || previousExpanded) ? 4 : 0;
           if (entry.kind === "agent") {
             previousExpanded = false;
-            agentRows(entry.agent, folderOf(entry.agent), tag, false, 0, false, topGap);
+            agentRows(entry.agent, folderOf(entry.agent), tag, false, inset, false, topGap);
             continue;
           }
           if (entry.kind === "folder") {
             previousExpanded = !entry.folded;
             const sole = singleWorkspaceEntry(entry.workspaceEntries);
             const shared = sole && sharedMachine(sole.members, (a) => terminalMachine(a.address));
-            pushRow(30, topGap, () => this.folderRow(entry, group, view, t, sole, shared));
+            pushRow(30, topGap, () => this.folderRow(entry, group, view, t, sole, shared, depth));
             if (entry.folded) continue;
             const folderTag = entry.byName ? entry.path : null;
             const innerFolderOf = (a) => (entry.byName ? (view.folderPaths?.[a.space] ?? entry.path) : entry.path);
             if (sole) {
-              for (const agent of sole.members) agentRows(agent, innerFolderOf(agent), folderTag, true, 0, Boolean(shared));
+              for (const agent of sole.members) agentRows(agent, innerFolderOf(agent), folderTag, true, Math.min(64, depth * 16), Boolean(shared));
             } else {
-              drawEntries(entry.workspaceEntries, innerFolderOf, folderTag, entry.key);
+              drawEntries(entry.workspaceEntries, innerFolderOf, folderTag, entry.key, depth + 1);
             }
             continue;
           }
@@ -833,9 +859,9 @@ export class Agents {
           const folded = this.workspaceFolds.has(key);
           previousExpanded = !folded;
           const shared = sharedMachine(entry.members, (a) => terminalMachine(a.address));
-          pushRow(30, topGap, () => this.workspaceRow(entry, key, view, t, folderOf(entry.members[0]), folded, shared));
+          pushRow(30, topGap, () => this.workspaceRow(entry, key, view, t, folderOf(entry.members[0]), folded, shared, inset));
           if (folded) continue;
-          for (const agent of entry.members) agentRows(agent, folderOf(agent), tag, true, 16, Boolean(shared));
+          for (const agent of entry.members) agentRows(agent, folderOf(agent), tag, true, 16 + inset, Boolean(shared));
         }
       };
       drawEntries(group.entries ?? group.workspaceEntries, () => null, null, group.id);
@@ -843,9 +869,21 @@ export class Agents {
     return rows;
   }
 
+  // Only tag a real folder prefix. A slash in a workspace name is just text.
+  workspaceLabel(agent, label, view, t, color, maxWidth, folder) {
+    const path = !folder && view.folderPaths?.[agent.space];
+    if (!path || !label?.startsWith(path + "/"))
+      return div().min_w(0).max_w(maxWidth).truncate().text_color(color).child(label);
+    const ink = resolveFolderColor(folderColor(view.folderGroups, path), t);
+    return h_flex().min_w(0).max_w(maxWidth).items_center().gap(5)
+      .child(div().min_w(0).max_w(Math.min(96, maxWidth * 0.48)).px(6).py(1).rounded(4)
+        .bg(folderTint(ink) || t.raised).text_color(ink).truncate().child(path))
+      .child(div().min_w(0).truncate().text_color(color).child(`/ ${stripFolder(label, path)}`));
+  }
+
   // A workspace line inside a section: the shared prefix once, with its count
   // and most urgent state; its rows below drop the prefix.
-  workspaceRow(entry, key, view, t, folder, folded, shared) {
+  workspaceRow(entry, key, view, t, folder, folded, shared, inset = 0) {
     const top = mostUrgent(entry.members.flatMap((a) => [this.displayStatus(a), ...this.childStatuses(a)]));
     const newest = folded ? Math.max(...entry.members.map((a) => this.since(a))) : 0;
     const holdsFocus = folded && entry.members.some(
@@ -866,7 +904,7 @@ export class Agents {
       .id(`agw-${key}`)
       .h(30)
       .flex_none()
-      .pl(folder ? 24 : 8)
+      .pl((folder ? 24 : 8) + inset)
       .pr(8)
       .gap(9)
       .items_center()
@@ -886,7 +924,7 @@ export class Agents {
           .min_w(0)
           .gap(5)
           .items_center()
-          .child(div().min_w(0).truncate().text_size(TEXT.body).text_color(color).child(entry.label))
+          .child(this.workspaceLabel(entry.members[0], entry.label, view, t, color, 200, folder).text_size(TEXT.body))
           .child(
             h_flex().flex_none().gap(2).items_center().text_size(TEXT.caption).text_color(t.dim)
               .child(String(entry.members.length))
@@ -952,7 +990,7 @@ export class Agents {
 
   // Draw the newest program last so it sits on top of the stack.
   folderIcons(members, chipBg, t) {
-    const items = stackedPrograms(members);
+    const items = members.length === 1 ? [members[0].program] : stackedPrograms(members);
     const stack = div().relative().h(18).w(18 + (items.length - 1) * 7).flex_none();
     for (let i = items.length - 1; i >= 0; i--) {
       stack.child(
@@ -973,7 +1011,7 @@ export class Agents {
     return stack;
   }
 
-  folderRow(entry, group, view, t, soleWorkspace, shared) {
+  folderRow(entry, group, view, t, soleWorkspace, shared, depth = 0) {
     const color = resolveFolderColor(folderColor(view.folderGroups, entry.path, entry.byName), t);
     const tint = color === t.muted ? null : folderTint(color);
     const holdsFocus = entry.folded && entry.members.some(
@@ -985,7 +1023,7 @@ export class Agents {
       .id(`agf-${entry.key}`)
       .h(30)
       .flex_none()
-      .px(8)
+      .pl(8 + Math.min(64, depth * 16)).pr(8)
       .gap(9)
       .items_center()
       .rounded(8)
@@ -1010,7 +1048,7 @@ export class Agents {
               .when(Boolean(tint), (el) => el.bg(tint))
               .truncate()
               .text_color(tint ? color : nameColor)
-              .child(entry.path),
+              .child(entry.label),
           )
           .when(Boolean(soleWorkspace), (el) => el.child(
             div().min_w(0).truncate().text_size(TEXT.small).text_color(t.muted).child(`/ ${soleWorkspace.label}`),
@@ -1070,6 +1108,7 @@ export class Agents {
         h_flex().flex_none().items_center().gap(5)
           .when(!hideMachine && Boolean(machine), (el) => el.child(MachineTag(machine)))
           .when(subs.length > 0, (el) => el.child(this.foldButton(a, subs, t)))
+          .when(this.missing?.has(a.address), el => el.child(missingBadge(t, this.missing.get(a.address))))
           .when(hovered, (el) => el.child(this.pinButton(a, t)))
           .when(!hovered && Boolean(when), (el) => el.child(
             div().flex_none().text_size(TEXT.caption).text_color(t.dim).child(duration(view.now - when)),
@@ -1121,14 +1160,9 @@ export class Agents {
       .min_w(0)
       .gap(5)
       .items_center()
-      .child(
-        div()
-          .min_w(0)
-          .max_w(namesSpace && more ? 120 : 200)
-          .truncate()
-          .text_color(color)
-          .child(name),
-      )
+      .child(namesSpace
+        ? this.workspaceLabel(a, name, view, t, color, more ? 180 : 200, folder)
+        : div().min_w(0).max_w(200).truncate().text_color(color).child(name))
       .when(namesSpace && Boolean(more), (el) =>
         el.child(div().flex_1().min_w(0).truncate().text_color(t.dim).child(`\u00b7 ${more}`)),
       );

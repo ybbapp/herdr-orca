@@ -1,3 +1,5 @@
+import { folderEntries } from "./agent-folders.js";
+import { RANK, SECTION } from "./agent-sleep.js";
 import { pinPosition, RAIL_WIDTH } from "./sidebar-width.js";
 import { workspaceRows } from "./workspace-rows.js";
 // The spaces list: the branch and PR status under each name, nested worktrees.
@@ -37,7 +39,7 @@ import { findNode } from "./find-node.js";
 import { TEXT, Icon, IconButton, Badge } from "./ui.js";
 import { HOVER_KEY, LIVE_KEY, PORTS_KEY } from "./card.js";
 import { noteOf, openNote } from "./notes.js";
-import { statusMark } from "./agents.js";
+import { icon as programIcon, statusMark } from "./agents.js";
 import { SpaceAgents, spaceActivity, tally } from "./space-agents.js";
 import { ORDER_KEY } from "./space-nav.js";
 import { groupTint, readGroups, groupsOn, isFolded, setFold, toggleFold, fileUnder, newGroupWith, openNameDialog, openProjectPicker, openGroupMenu, decorateFolderHeader } from "./groups.js";
@@ -1951,42 +1953,123 @@ export class Spaces {
     return box;
   }
 
-  pinnedBar(t, liveAgents, ids, width = Infinity) {
-    if (!Array.isArray(ids) || !ids.length) return null;
-    // Keep unavailable machines in storage so reconnecting restores their shortcuts.
+  railRows(items, tab, live, rankOf, button, t) {
+    const paths = shared("better-sidebar.space-folder-paths") ?? {};
+    const folds = this.railFolds ??= {};
+    const rows = [];
+    const header = (key, label, title, color, folder) => {
+      rows.push(h_flex().id("rail-group-" + key).flex_none().relative().w(40).h(22)
+        .items_center().justify_center().rounded(6)
+        .cursor_pointer().tooltip(title).text_color(color).text_size(12).font_medium()
+        .bg(folder ? t.chrome : t.selected).hover(s => s.bg(t.hover))
+        .on_click((_e, cx) => { folds[key] = !folds[key]; cx.notify(); })
+        .child(div().absolute().left(1).top(6).child(Icon(folds[key] ? "chevron-right" : "chevron-down", 10)))
+        .child(Array.from(label.trim())[0]?.toUpperCase() ?? "•"));
+    };
+    const draw = (entries, status) => {
+      for (const entry of entries) {
+        if (entry.kind === "folder") {
+          header(entry.key, entry.label, entry.path + " · " + entry.members.length, t.muted, true);
+          if (!folds[entry.key]) draw(entry.rows, status);
+        } else {
+          const { w, agent } = entry.agent;
+          rows.push(button(w, 0, status, agent));
+        }
+      }
+    };
+    const groups = new Map();
+    for (const w of items) {
+      if (tab === "workspaces") {
+        const machine = w.machine ?? null;
+        if (!groups.has(machine)) groups.set(machine, []);
+        groups.get(machine).push({ space: w.id, w });
+        continue;
+      }
+      // One shortcut per workspace in each status. Focus its most recent agent.
+      const targets = new Map();
+      for (const a of live.bySpace.get(w.id)) {
+        const rank = rankOf(a);
+        if (!targets.has(rank) || a.seq > targets.get(rank).seq) targets.set(rank, a);
+      }
+      for (const [rank, agent] of targets) {
+        if (!groups.has(rank)) groups.set(rank, []);
+        groups.get(rank).push({ space: w.id, w, agent });
+      }
+    }
+    if (tab === "workspaces") {
+      const hosts = [...groups.keys()].sort((a, b) => a === null ? -1 : b === null ? 1 : a.localeCompare(b));
+      for (const host of hosts) {
+        const label = host ?? "local";
+        const key = host === null ? tab : tab + ":" + encodeURIComponent(host);
+        if (hosts.length > 1) {
+          const rule = () => div().flex_1().h(1).bg(t.border);
+          const hostKey = "rail-host-" + key;
+          const folded = folds[hostKey];
+          rows.push(h_flex().id(hostKey).w(60).h(22).flex_none().items_center().gap(2)
+            .rounded(5).cursor_pointer().hover(s => s.bg(t.hover))
+            .tooltip(label + " · " + groups.get(host).length)
+            .on_click((_e, cx) => { folds[hostKey] = !folded; cx.notify(); })
+            .child(rule())
+            .child(Icon(folded ? "chevron-right" : "chevron-down", 10).text_color(t.muted))
+            .child(div().max_w(38).truncate().text_size(11).text_color(t.muted).child(label))
+            .child(rule()));
+          if (folded) continue;
+        }
+        draw(folderEntries(groups.get(host), key, paths, () => 0, folds, false, true), null);
+      }
+    } else {
+      for (const [status, rank] of Object.entries(RANK)) {
+        const members = groups.get(rank);
+        if (!members) continue;
+        header(status, SECTION[rank], SECTION[rank] + " · " + members.length, tone(t, status), false);
+        if (!folds[status]) draw(folderEntries(members, status, paths, () => 0, folds, false, true), status);
+      }
+    }
+    return rows;
+  }
+
+  workspaceBar(t, liveAgents, ids, width, tab = null, rankOf = null) {
+    if (!tab && !ids?.length) return null;
     const live = new Map(spaces().map(w => [w.id, w]));
-    const pinned = [...new Set(ids)].map(id => live.get(id)).filter(Boolean);
-    if (!pinned.length) return null;
-    const checkouts = indexCheckouts(pinned, this.renderPanes ?? panes()).bySpace;
+    const pins = new Set(ids);
+    const items = tab ? [...live.values()].filter(w => !pins.has(w.id) &&
+      (tab === "workspaces" || liveAgents.bySpace.has(w.id)))
+      : [...pins].map(id => live.get(id)).filter(Boolean);
+    if (!items.length) return null;
+    const checkouts = indexCheckouts(items, this.renderPanes ?? panes()).bySpace;
     // Use projectOf's machine-aware lookup even when the Agents tab is
     // showing and no workspace list frame exists.
     const style = { settings: this.projectSettings, colors: shared("space.colors") ?? {} };
     const rail = width <= RAIL_WIDTH;
     const moving = !rail && width < 180;
     const bar = rail
-      ? v_flex().flex_1().min_h(0).items_center().gap(4).py(5)
+      ? v_flex().when(Boolean(tab), el => el.flex_1().min_h(88)).when(!tab, el => el.min_h(0).flex_shrink_1()).items_center().gap(4).py(5)
       : h_flex().flex_none().max_h(142).flex_wrap().gap(4).px(6).py(5);
-    const buttons = pinned.map((w, i) => {
+    const button = (w, i, status = null, agent = null) => {
         const g = this.git[checkouts.get(w.id).key];
-        const box = h_flex().id(`workspace-pin-${w.id}`).relative().flex_none().size(Math.min(40, width - 6)).rounded(9)
+        const box = h_flex().id(`workspace-${status ? "rail-" + status : tab ? "rail" : "pin"}-${w.id}`).relative().flex_none().size(Math.min(40, width - 6)).rounded(9)
           .when(moving, el => {
             const { x, y } = pinPosition(i, width);
             return el.absolute().left(x).top(y);
           })
-          .items_center().justify_center().bg(w.active ? t.selected : t.raised)
+          .items_center().justify_center().bg(w.active ? t.selected : tab ? t.chrome : t.raised)
           .cursor_pointer().hover(s => s.bg(t.hover))
-          .tooltip([shownName(w, g, style.settings), w.machine, w.folder].filter(Boolean).join(" · "))
-          .on_click(() => run("space.select", { id: w.id }))
+          .tooltip([status && SECTION[RANK[status]], agent?.program?.name || agent?.app, agent?.title, shownName(w, g, style.settings), w.machine, w.folder].filter(Boolean).join(" · "))
+          .on_click(() => agent?.pane ? run("pane.focus", { pane: agent.pane }) : run("space.select", { id: w.id }))
           .on_mouse_down("right", () => this.menu(w))
-          .child(this.avatar(w, t, g, style, 28));
-        return this.badges(box, spaceActivity(liveAgents, w.id), t);
-      });
+          .child(agent
+            ? programIcon(agent.program, 24, t.foreground) ?? Icon("terminal", 22).text_color(t.muted)
+            : this.avatar(w, t, g, style, 28));
+        return this.badges(box, status ? { top: status, working: status === "working" } : spaceActivity(liveAgents, w.id), t);
+    };
+    const buttons = tab ? this.railRows(items, tab, liveAgents, rankOf, button, t)
+      : items.map((w, i) => button(w, i));
     if (moving) {
-      const h = pinPosition(pinned.length - 1, width).y + 45;
+      const h = pinPosition(items.length - 1, width).y + 45;
       return v_flex().id("workspace-pins").w_full().min_h(0).overflow_y_scroll()
         .child(div().relative().flex_none().w_full().h(h).children(buttons));
     }
-    return bar.id("workspace-pins").w_full().overflow_y_scroll().children(buttons);
+    return bar.id(tab ? "workspace-rail-" + tab : "workspace-pins").w_full().overflow_y_scroll().children(buttons);
 
   }
 

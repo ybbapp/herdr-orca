@@ -33,3 +33,12 @@ Deno.test("pin positions match wrapped row and centered column endpoints", () =>
     check(pinPosition(i, 180).y, 5 + 44 * Math.floor(i / 3));
   }
 });
+
+Deno.test("pulling out of the rail restores the saved width on release", () => {
+  check(releaseWidth(117, 76, 320), 76);
+  check(releaseWidth(118, 76, 320), 320);
+  check(releaseWidth(170, 76), 268);
+  check(releaseWidth(314, 76, 320), 320);
+  check(releaseWidth(350, 76, 320), 350);
+  check(releaseWidth(159, 320, 320), 76);
+});

@@ -7,7 +7,7 @@ import { agents, terminals, focused, spaces, run, shared, setShared, layout } fr
 import { findNode } from "./find-node.js";
 import { nextInlineAgents } from "./toggle-agents.js";
 import { TEXT, Icon, MachineTag } from "./ui.js";
-import { renameSession, kidStatus, duration, icon, statusMark, statusSlot, agentTreeForRender } from "./agents.js";
+import { missingBadge, renameSession, kidStatus, duration, icon, statusMark, statusSlot, agentTreeForRender } from "./agents.js";
 import { derivedStatus, mostUrgent, idleSinceMs, DEFAULT_SLEEP_AFTER_MS } from "./agent-sleep.js";
 import { agentTrees, topLevelAgents, foreignMachine, subAgentTooltip, subMachineTooltip } from "./agent-tree.js";
 import { agentTitleContext, agentTooltip, resolveAgentTitle } from "./agent-title.js";
@@ -34,7 +34,7 @@ export function readAgents(view) {
     bySpace.get(a.space).push(a);
   }
   return {
-    all, terminalPanes: snapshot?.paneOf, activity: new Map(), names: snapshot?.names,
+    all, missing: snapshot?.missing, terminalPanes: snapshot?.paneOf, activity: new Map(), names: snapshot?.names,
     listed, status, bySpace, byAddress, topLevel, tree,
     paneOf: new Map(listed.map((a) => [a.address, a.pane])),
   };
@@ -234,6 +234,7 @@ export class SpaceAgents {
       .when(a.focused, (el) => el.bg(t.raised))
       .when(Boolean(pic), (el) => el.child(pic))
       .child(div().flex_1().min_w(0).truncate().text_size(12.5).text_color(color).child(name))
+      .when(this.view.missing?.has(a.address), el => el.child(missingBadge(t, this.view.missing.get(a.address))))
       .when(subs.length > 0, (el) => el.child(this.foldButton(a, subs, t)))
       .when(Boolean(when), (el) => el.child(div().flex_none().text_size(TEXT.caption).text_color(t.dim).child(duration(this.now - when))))
       .child(statusMark(t, shown));

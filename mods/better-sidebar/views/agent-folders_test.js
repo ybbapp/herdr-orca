@@ -36,7 +36,7 @@ Deno.test("two or more in a folder gather; one alone and unfiled agents stay fla
     { address: "e", space: "s4" },
   ];
   const entries = folderEntries(list, "sec-1", paths, since({}), {});
-  equal(shape(entries), [["work", ["a", "c"], true], "b", "d", "e"]);
+  equal(shape(entries), [["work", ["a", "c", "e"], true], "b", "d"]);
   equal(entries[0].key, "sec-1|work");
 });
 
@@ -58,12 +58,12 @@ Deno.test("by folder name, the same name under different projects is one tag", (
   equal(folderKey("work/api", false), "work/api");
 });
 
-Deno.test("by folder name, one agent in that name stays flat", () => {
+Deno.test("by folder name, a parent and its descendant share a heading", () => {
   const list = [
     { address: "a", space: "s1" },
     { address: "e", space: "s4" },
   ];
-  equal(shape(folderEntries(list, "sec-1", paths, since({}), {}, true)), ["a", "e"]);
+  equal(shape(folderEntries(list, "sec-1", paths, since({}), {}, true)), [["work", ["a", "e"], true]]);
 });
 
 Deno.test("same folder name across machines merges into one group", () => {
@@ -189,4 +189,30 @@ Deno.test("missing programs leave slots for fallback icons", () => {
   const stack = stackedPrograms([{}, {}]);
   equal(stack.length, 2);
   equal(stack.every((program) => program === undefined), true);
+});
+
+Deno.test("wdgt includes mono without dropping the subfolder or matching wdgt-tools", () => {
+  const paths = { a: "wdgt/mono", b: "wdgt", c: "wdgt", d: "wdgt-tools" };
+  const list = Object.keys(paths).map(space => ({ space, address: space }));
+  for (const byName of [true, false]) {
+    const entries = folderEntries(list, "sec-3", paths, since({}), {}, byName);
+    equal(shape(entries), [["wdgt", ["a", "b", "c"], true], "d"]);
+    equal(stripFolder("wdgt/mono/widgetabot", byName ? paths.a : "wdgt", byName ? "wdgt" : null), "mono/widgetabot");
+  }
+  equal(stripFolder("org/wdgt/mono/widgetabot", "org/wdgt/mono", "wdgt"), "org/mono/widgetabot");
+});
+
+Deno.test("nested folders include intermediate nodes, independent folds and stable counts", () => {
+  const paths = { a: "wdgt/mono/web", b: "wdgt/api", c: "wdgt/mono", d: "other/mono", e: "other" };
+  const list = Object.keys(paths).map(space => ({ space, address: space }));
+  const entries = folderEntries(list, "sec-3", paths, since({ a: 12, b: 3 }), {
+    "sec-3|wdgt": false, "sec-3|wdgt/mono": true,
+  });
+  equal(shape(entries), [["wdgt", ["a", "b", "c"], false], ["other", ["d", "e"], true]]);
+  const [mono, api] = entries[0].rows;
+  equal([mono.label, mono.folded, mono.since, mono.members.length], ["mono", true, 12, 2]);
+  equal([api.label, api.folded], ["api", false]);
+  equal(mono.rows[0].key, "sec-3|wdgt/mono/web");
+  equal(mono.rows[0].rows[0].agent.address, "a");
+  equal(entries[1].rows[0].folded, false);
 });

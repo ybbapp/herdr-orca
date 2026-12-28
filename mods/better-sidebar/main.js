@@ -50,10 +50,25 @@ export default class BetterSidebar extends View {
     this.pins.refresh(cx);
     const t = theme();
     const live = readAgents("sidebar");
-    const pins = this.spaces.pinnedBar(t, live, this.pins.visible(), width);
+    const ids = this.pins.visible();
+    const pins = this.spaces.workspaceBar(t, live, ids, width);
     const root = v_flex().size_full().relative().min_h(0).overflow_hidden().bg(t.chrome)
       .when(Boolean(pins), el => el.child(pins));
-    if (!fade) return root.child(sidebarGrip(this, t));
+    if (!fade) {
+      if (stored === "agents") this.agents.prepareActivity(live);
+      const others = this.spaces.workspaceBar(t, live, ids, width, stored, a => this.agents.rank(a));
+      const mode = (tab, icon, label) => h_flex().id("rail-" + tab).size(24).rounded(6)
+        .items_center().justify_center().cursor_pointer().tooltip(label)
+        .bg(stored === tab ? t.selected : t.chrome).hover(s => s.bg(t.hover))
+        .on_click(() => this.setTab(tab))
+        .child(Icon(icon, 15).text_color(stored === tab ? t.foreground : t.muted));
+      return root.child(h_flex().flex_none().h(34).items_center().justify_center().gap(2)
+        .border_t(1).border_color(t.border)
+        .child(mode("workspaces", "folder", "Workspaces"))
+        .child(mode("agents", "bot", "Agents")))
+        .when(Boolean(others), el => el.child(others))
+        .child(sidebarGrip(this, t));
+    }
     const { listed, all, terminalPanes } = live;
     const blocked = blockedCount(listed);
     const loose = unassignedTerminals(all, terminalPanes, listed);
