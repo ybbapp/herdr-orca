@@ -224,6 +224,38 @@ function hostBadge(t, space, localHost, id = "workspace-host") {
     .child(div().max_w(130).truncate().child(name));
 }
 
+function tabStrip() {
+  const all = spaces();
+  const space = all.find(p => p.active);
+  const name = shared("better-sidebar.global-workspace");
+  const pins = shared("better-sidebar.pin-order") ?? [];
+  const group = name && space?.name === name ? all.filter(w => w.name === name)
+    .sort((a, b) => Number(!!a.machine) - Number(!!b.machine)) : [];
+  const merged = group.length > 1 && group.some(w => pins.includes(w.id));
+  const shown = (merged ? group : space ? [space] : []).flatMap(owner =>
+    owner.tabs.map(c => ({ ...c, owner, active: owner.active && c.active })));
+  return { space, merged, shown };
+}
+
+function selectTab(c) {
+  if (!c) return;
+  if (!c.owner.active) run("space.select", { id: c.owner.id });
+  run("tab.select", { id: c.id });
+}
+
+function navigateTab(command) {
+  const { merged, shown } = tabStrip();
+  const index = Number(command.split(":")[1]);
+  const prev = command === "prev-tab";
+  if (!merged) {
+    if (index) return run("tab.select", { index });
+    return run(prev ? "tab.prev" : "tab.next", {});
+  }
+  if (index) return selectTab(shown[index - 1]);
+  const i = shown.findIndex(c => c.active);
+  if (shown.length) selectTab(shown[(i + (prev ? -1 : 1) + shown.length) % shown.length]);
+}
+
 export default class Tabs extends View {
   init(_props, cx) {
     this.pressed = null;
@@ -247,6 +279,7 @@ export default class Tabs extends View {
       for (;;) {
         const c = await nextCommand();
         if (c === "new-space") run("space.new", newSpaceArgs());
+        else if (c === "next-tab" || c === "prev-tab" || /^select-tab:[1-9]$/.test(c)) navigateTab(c);
         else if (c === "next-pane") stepPane(1);
         else if (c === "prev-pane") stepPane(-1);
         else if (c === "close-tab" || c.startsWith("close-tab:")) closeTab(c.slice("close-tab:".length), cx, c === "close-tab");
@@ -286,19 +319,7 @@ export default class Tabs extends View {
 
   render() {
     const t = theme();
-    const all = spaces();
-    const space = all.find(p => p.active);
-    const name = shared("better-sidebar.global-workspace");
-    const pins = shared("better-sidebar.pin-order") ?? [];
-    const group = name && space?.name === name ? all.filter(w => w.name === name)
-      .sort((a, b) => Number(!!a.machine) - Number(!!b.machine)) : [];
-    const merged = group.length > 1 && group.some(w => pins.includes(w.id));
-    const shown = (merged ? group : space ? [space] : []).flatMap(owner =>
-      owner.tabs.map(c => ({ ...c, owner, active: owner.active && c.active })));
-    const select = c => {
-      if (!c.owner.active) run("space.select", { id: c.owner.id });
-      run("tab.select", { id: c.id });
-    };
+    const { space, merged, shown } = tabStrip();
     const activity = tabActivity();
     const visiblePanes = panes();
     const stop = (_e, cx) => cx.stop_propagation();
@@ -316,7 +337,7 @@ export default class Tabs extends View {
           const from = shown.find(x => x.id === this.pressed);
           this.pressed = null;
           if (!from || from.owner !== c.owner) return;
-          if (from.id === c.id) select(c);
+          if (from.id === c.id) selectTab(c);
           else run("tab.move", { id: from.id, index: c.owner.tabs.findIndex(x => x.id === c.id) + 1 });
         })
         .on_mouse_down("right", (_e, cx) => { cx.stop_propagation(); openOverlay({ mod: "my-menu", kind: "popup", width: 200, props: { tab: "tab", target: { id: c.id, space: c.owner.id } } }); })
@@ -356,9 +377,7 @@ export default class Tabs extends View {
     return h_flex().size_full().min_w(0).px(10).pl(lightsPadding).gap(3).items_center().bg(t.chrome).border_b(1).border_color(t.border)
       .on_mouse_up("left", () => { this.pressed = null; })
       .on_scroll_wheel(e => { if (Math.abs(e.delta.y) < 1) return;
-        if (!merged || !shown.length) return run(e.delta.y > 0 ? "tab.prev" : "tab.next");
-        const i = shown.findIndex(c => c.active);
-        select(shown[(i + (e.delta.y > 0 ? -1 : 1) + shown.length) % shown.length]); })
+        navigateTab(e.delta.y > 0 ? "prev-tab" : "next-tab"); })
       .when(Boolean(sidebar?.hidden || rail), el => el.child(button("sidebar-toggle", svg("mods/workspace-chrome/sidebar.svg").size(15), () => {
         if (!rail) return run("layout.toggle", { id: "sidebar" });
         const saved = shared("sidebar.width");
