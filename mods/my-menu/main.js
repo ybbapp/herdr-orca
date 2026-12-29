@@ -89,7 +89,13 @@ function pinRequests() {
   const requests = shared(PIN_REQUESTS);
   return Array.isArray(requests) ? requests : [];
 }
-function pinned(id) {
+function pinOwners(id) {
+  const all = spaces();
+  const name = all.find(w => w.id === id)?.name;
+  return (name ? all.filter(w => w.name === name).map(w => w.id) : [id]).filter(ownsPin);
+}
+function pinned(id) { return pinOwners(id).length > 0; }
+function ownsPin(id) {
   const pending = pinRequests().find(r => r.id === id);
   const ids = shared("better-sidebar.pin-order") ?? shared("better-sidebar.pinned-spaces");
   return pending ? pending.pinned : Array.isArray(ids) && ids.includes(id);
@@ -244,7 +250,10 @@ export default class Menu extends View {
       // this persistent queue, retaining only the latest intent per workspace.
       const queue = pinRequests();
       const at = Math.max(Date.now(), ...queue.map(r => r.at + 1));
-      setShared(PIN_REQUESTS, [...queue.filter(r => r.id !== id), { id, at, pinned: !pinned(id) }]);
+      const owners = pinOwners(id);
+      const targets = owners.length ? owners : [id];
+      setShared(PIN_REQUESTS, [...queue.filter(r => !targets.includes(r.id)),
+        ...targets.map(id => ({ id, at, pinned: !owners.length }))]);
     }
     else if (it[1] === "move-folder") {
       const s = spaces().find((x) => x.id === it[2].space);

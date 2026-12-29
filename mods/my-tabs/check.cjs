@@ -12,7 +12,7 @@ function element(src) {
       if (key === "when") { if (args[0]) args[1](proxy); }
       else if (key === "child") node.items.push(args[0]);
       else if (key === "children") node.items.push(...args[0]);
-      else if (key.startsWith("on_")) node.handlers[key] = args.at(-1);
+      else if (key.startsWith("on_")) { node.handlers[key] = args.at(-1); node.handlers[key + "_" + args[0]] = args.at(-1); }
       else if (key === "id") node.key = args[0];
       else node.style[key] = args[0];
       return proxy;
@@ -111,6 +111,39 @@ agentList[0].status = "idle";
 assert(!unread(tab("ta")));
 assert(unread(tab("tb")));
 agentList = []; termList = []; spaceList = [];
+
+{
+  const key = "better-sidebar.global-workspace";
+  state[key] = "mypeless";
+  state["better-sidebar.pin-order"] = ["elo/s"];
+  const remote = { id: "elo/s", machine: "elo", name: "mypeless", active: false,
+    tabs: [{ id: "elo/r", name: "Remote", active: true }, { id: "elo/b", name: "B" }] };
+  const local = { id: "s", machine: null, name: "mypeless", active: true,
+    tabs: [{ id: "l", name: "Local", active: true }] };
+  spaceList = [remote, local];
+  const strip = () => childIds(find(tabs.render(), "tab-scroll"));
+  assert.deepEqual(strip(), ["workspace-host-s", "tab-l", "workspace-host-elo/s", "tab-elo/r", "tab-elo/b"]);
+  assert(!find(tabs.render(), "close-elo/r"));
+  const drag = (a, b) => {
+    tab(a).handlers.on_mouse_down_left({}, { stop_propagation() {} });
+    tab(b).handlers.on_mouse_up();
+  };
+  calls.length = 0;
+  drag("l", "elo/b");
+  assert.equal(calls.length, 0);
+  drag("elo/b", "elo/b");
+  assert.deepEqual(calls, [["space.select", { id: "elo/s" }], ["tab.select", { id: "elo/b" }]]);
+  local.active = false; remote.active = true;
+  assert.equal(strip().length, 5);
+  local.name = "other";
+  assert.deepEqual(strip(), ["tab-elo/r", "tab-elo/b"]);
+  local.name = remote.name;
+  state[key] = null;
+  assert.deepEqual(strip(), ["tab-elo/r", "tab-elo/b"]);
+  delete state["better-sidebar.pin-order"];
+  delete state[key];
+  spaceList = [];
+}
 
 // Hidden: the button is still there, to show it again, and it toggles the sidebar.
 calls.length = 0;

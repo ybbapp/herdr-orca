@@ -208,14 +208,14 @@ function rememberLocalHost(name) {
 
 // Capsule naming the machine the open workspace lives on. Remote uses the space's machine
 // (no remote command). Local uses the cached short hostname, filled in by init().
-function hostBadge(t, space, localHost) {
+function hostBadge(t, space, localHost, id = "workspace-host") {
   if (!space) return null;
   const remote = Boolean(space.machine);
   const name = remote ? String(space.machine) : localHost;
   if (!name) return null;
   const icon = remote ? "mods/workspace-chrome/server.svg" : "mods/workspace-chrome/monitor.svg";
   const fg = remote ? t.accent : t.muted;
-  return h_flex().id("workspace-host").h(24).px(8).mr(4).gap(5).flex_none().items_center().rounded(6)
+  return h_flex().id(id).h(24).px(8).mr(4).gap(5).flex_none().items_center().rounded(6)
     .border(1).border_color(remote ? t.accent : t.border)
     .bg(remote ? t.accent + "33" : t.raised)
     .text_color(fg).text_size(11.5).font_medium()
@@ -286,8 +286,19 @@ export default class Tabs extends View {
 
   render() {
     const t = theme();
-    const space = spaces().find(p => p.active);
-    const shown = space?.tabs ?? [];
+    const all = spaces();
+    const space = all.find(p => p.active);
+    const name = shared("better-sidebar.global-workspace");
+    const pins = shared("better-sidebar.pin-order") ?? [];
+    const group = name && space?.name === name ? all.filter(w => w.name === name)
+      .sort((a, b) => Number(!!a.machine) - Number(!!b.machine)) : [];
+    const merged = group.length > 1 && group.some(w => pins.includes(w.id));
+    const shown = (merged ? group : space ? [space] : []).flatMap(owner =>
+      owner.tabs.map(c => ({ ...c, owner, active: owner.active && c.active })));
+    const select = c => {
+      if (!c.owner.active) run("space.select", { id: c.owner.id });
+      run("tab.select", { id: c.id });
+    };
     const activity = tabActivity();
     const visiblePanes = panes();
     const stop = (_e, cx) => cx.stop_propagation();
@@ -300,13 +311,15 @@ export default class Tabs extends View {
       return h_flex().id(`tab-${c.id}`).h(29).px(10).gap(7).rounded(7).items_center().flex_none().text_size(12.8)
         .border(1).border_color(c.active ? t.border : t.chrome).bg(c.active ? t.raised : t.chrome).text_color(c.active ? t.foreground : t.muted)
         .hover(s => s.bg(t.hover))
-        .on_mouse_down("left", (e, cx) => { cx.stop_propagation(); this.pressed = i; if (e.click_count === 2) run("tab.rename", { id: c.id }); })
+        .on_mouse_down("left", (e, cx) => { cx.stop_propagation(); this.pressed = c.id; if (e.click_count === 2) run("tab.rename", { id: c.id }); })
         .on_mouse_up("left", () => {
-          const from = this.pressed; this.pressed = null;
-          if (from !== null && from !== i) run("tab.move", { id: shown[from].id, index: space.tabs.findIndex(x => x.id === c.id) + 1 });
-          else run("tab.select", { id: c.id });
+          const from = shown.find(x => x.id === this.pressed);
+          this.pressed = null;
+          if (!from || from.owner !== c.owner) return;
+          if (from.id === c.id) select(c);
+          else run("tab.move", { id: from.id, index: c.owner.tabs.findIndex(x => x.id === c.id) + 1 });
         })
-        .on_mouse_down("right", (_e, cx) => { cx.stop_propagation(); openOverlay({ mod: "my-menu", kind: "popup", width: 200, props: { tab: "tab", target: { id: c.id, space: space.id } } }); })
+        .on_mouse_down("right", (_e, cx) => { cx.stop_propagation(); openOverlay({ mod: "my-menu", kind: "popup", width: 200, props: { tab: "tab", target: { id: c.id, space: c.owner.id } } }); })
         .child(tabIcon(program, states, t))
         .child(div().max_w(170).truncate().child(c.zoomed ? `${name} Z` : name))
         .when(c.active, el => el.child(div().id(`close-${c.id}`).text_color(t.dim).on_mouse_down("left", stop).on_click((_e, cx) => { cx.stop_propagation(); closeTab(c.id, cx); }).child(svg("mods/pane/close.svg").size(12))));
@@ -333,11 +346,19 @@ export default class Tabs extends View {
           else { run("layout.select", { stack: "panel-body", child: id }); run("layout.show", { id: "panel" }); }
         }).child(svg(icon).size(14)).child(label);
     };
-    const mark = hostBadge(t, space, this.localHost);
+    const mark = !merged && hostBadge(t, space, this.localHost);
+    const strip = shown.flatMap((c, i) => {
+      const badge = merged && (!i || shown[i - 1].owner.machine !== c.owner.machine)
+        ? hostBadge(t, c.owner, this.localHost || "Local", "workspace-host-" + c.owner.id) : null;
+      return badge ? [badge, item(c, i)] : [item(c, i)];
+    });
     // On macOS the traffic lights replace the brand button in the narrow rail.
     return h_flex().size_full().min_w(0).px(10).pl(lightsPadding).gap(3).items_center().bg(t.chrome).border_b(1).border_color(t.border)
       .on_mouse_up("left", () => { this.pressed = null; })
-      .on_scroll_wheel(e => { if (Math.abs(e.delta.y) >= 1) run(e.delta.y > 0 ? "tab.prev" : "tab.next"); })
+      .on_scroll_wheel(e => { if (Math.abs(e.delta.y) < 1) return;
+        if (!merged || !shown.length) return run(e.delta.y > 0 ? "tab.prev" : "tab.next");
+        const i = shown.findIndex(c => c.active);
+        select(shown[(i + (e.delta.y > 0 ? -1 : 1) + shown.length) % shown.length]); })
       .when(Boolean(sidebar?.hidden || rail), el => el.child(button("sidebar-toggle", svg("mods/workspace-chrome/sidebar.svg").size(15), () => {
         if (!rail) return run("layout.toggle", { id: "sidebar" });
         const saved = shared("sidebar.width");
@@ -345,7 +366,7 @@ export default class Tabs extends View {
         run("layout.resize", { id: "sidebar", px: saved >= 200 ? saved : 268 });
       }).tooltip(rail ? "Expand sidebar" : "Show sidebar")))
       .when(Boolean(mark), el => el.child(mark))
-      .child(h_flex().id("tab-scroll").flex_1().min_w(0).h_full().items_center().gap(3).overflow_x_scrollbar().children(shown.map(item)))
+      .child(h_flex().id("tab-scroll").flex_1().min_w(0).h_full().items_center().gap(3).overflow_x_scrollbar().children(strip))
       .child(button("tab-new", "+", () => openOverlay({ mod: "my-new-menu", kind: "popup", width: 250, height: 543 })))
       .child(popupButton("automations", "Automations", "automations"))
       .child(popupButton("better-config", "Mod settings", "settings"))

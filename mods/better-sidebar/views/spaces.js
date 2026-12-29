@@ -1862,7 +1862,7 @@ export class Spaces {
               fileUnder(key, group, m);
             }
           }
-        } else if (from === i && !this.dragging) run("space.select", { id: w.id });
+        } else if (from === i && !this.dragging) this.selectWorkspace(w);
         this.endDrag();
         cx.notify();
       });
@@ -2028,39 +2028,57 @@ export class Spaces {
     return rows;
   }
 
+  selectWorkspace(w, global = false) {
+    setShared("better-sidebar.global-workspace", global ? w.name : null);
+    run("space.select", { id: w.id });
+  }
+
   workspaceBar(t, liveAgents, ids, width, tab = null, rankOf = null) {
     if (!tab && !ids?.length) return null;
     const live = new Map(spaces().map(w => [w.id, w]));
     const pins = new Set(ids);
-    const items = tab ? [...live.values()].filter(w => !pins.has(w.id) &&
-      (tab === "workspaces" || liveAgents.bySpace.has(w.id)))
-      : [...pins].map(id => live.get(id)).filter(Boolean);
+    const all = [...live.values()];
+    const groups = new Map();
+    for (const id of pins) {
+      const w = live.get(id);
+      if (!w || groups.has(w.name)) continue;
+      groups.set(w.name, all.filter(x => x.name === w.name)
+        .sort((a, b) => Number(!!a.machine) - Number(!!b.machine)));
+    }
+    // Keep individual host entries reachable even in the narrow rail.
+    const items = tab ? all.filter(w => (!pins.has(w.id) || groups.get(w.name)?.length > 1) &&
+      (tab === "workspaces" || liveAgents.bySpace.get(w.id)?.length))
+      : [...groups.values()].map(group => group[0]);
     if (!items.length) return null;
-    const checkouts = indexCheckouts(items, this.renderPanes ?? panes()).bySpace;
+    const checkouts = indexCheckouts(all, this.renderPanes ?? panes()).bySpace;
+    const globalName = shared("better-sidebar.global-workspace");
     // Use projectOf's machine-aware lookup even when the Agents tab is
     // showing and no workspace list frame exists.
-    const style = { settings: this.projectSettings, colors: shared("space.colors") ?? {} };
+    const style = { spaceList: all, checkouts, settings: this.projectSettings, colors: shared("space.colors") ?? {} };
     const rail = width <= RAIL_WIDTH;
     const moving = !rail && width < 180;
     const bar = rail
       ? v_flex().when(Boolean(tab), el => el.flex_1().min_h(88)).when(!tab, el => el.min_h(0).flex_shrink_1()).items_center().gap(4).py(5)
       : h_flex().flex_none().max_h(142).flex_wrap().gap(4).px(6).py(5);
     const button = (w, i, status = null, agent = null) => {
+        const members = !tab && groups.get(w.name);
+        const selected = members?.length > 1 ? globalName === w.name && members.some(x => x.active) : w.active;
         const g = this.git[checkouts.get(w.id).key];
+        const name = shownName(w, g, style.settings);
         const box = h_flex().id(`workspace-${status ? "rail-" + status : tab ? "rail" : "pin"}-${w.id}`).relative().flex_none().size(Math.min(40, width - 6)).rounded(9)
           .when(moving, el => {
             const { x, y } = pinPosition(i, width);
             return el.absolute().left(x).top(y);
           })
-          .items_center().justify_center().bg(w.active ? t.selected : tab ? t.chrome : t.raised)
+          .items_center().justify_center().bg(selected ? t.selected : tab ? t.chrome : t.raised)
           .cursor_pointer().hover(s => s.bg(t.hover))
-          .tooltip([status && SECTION[RANK[status]], agent?.program?.name || agent?.app, agent?.title, shownName(w, g, style.settings), w.machine, w.folder].filter(Boolean).join(" · "))
-          .on_click(() => agent?.pane ? run("pane.focus", { pane: agent.pane }) : run("space.select", { id: w.id }))
+          .tooltip([status && SECTION[RANK[status]], agent?.program?.name || agent?.app, agent?.title, name, ...(members?.length > 1 ? members.map(x => x.machine || "local") : [w.machine, w.folder])].filter(Boolean).join(" · "))
+          .on_click(() => agent?.pane ? run("pane.focus", { pane: agent.pane }) : this.selectWorkspace(w, !tab))
           .on_mouse_down("right", () => this.menu(w))
           .child(agent
             ? programIcon(agent.program, 24, t.foreground) ?? Icon("terminal", 22).text_color(t.muted)
             : this.avatar(w, t, g, style, 28));
-        return this.badges(box, status ? { top: status, working: status === "working" } : spaceActivity(liveAgents, w.id), t);
+        return this.badges(box, status ? { top: status, working: status === "working" } : members ? tally(liveAgents, members.map(x => x.id)) : spaceActivity(liveAgents, w.id), t);
     };
     const buttons = tab ? this.railRows(items, tab, liveAgents, rankOf, button, t)
       : items.map((w, i) => button(w, i));
@@ -2073,9 +2091,21 @@ export class Spaces {
 
   }
 
+  chosenIcon(w, g, style) {
+    const id = w.machine ? w.id.slice(w.machine.length + 1) : w.id;
+    const own = g?.repo ? projectOf(w, g, style.settings)?.icon
+      : style.settings?.[JSON.stringify([w.machine ?? null, "space", id])]?.icon;
+    return own?.kind === "letter" || (own?.kind === "emoji" && own.emoji) ? own : null;
+  }
+
   avatar(w, t, g, style = this.frame, size = 18) {
-    // A project's chosen emoji or letter tile wins over the automatic image.
-    const own = projectOf(w, g, style.settings)?.icon;
+    let own = this.chosenIcon(w, g, style);
+    // Borrow only the appearance. Never copy settings across machines.
+    if (!own && w.name) for (const other of style.spaceList ?? []) {
+      if (other.name !== w.name || other.machine === w.machine) continue;
+      own = this.chosenIcon(other, this.git[style.checkouts.get(other.id)?.key], style);
+      if (own) break;
+    }
     if (own?.kind === "emoji" && own.emoji)
       return h_flex().size(size).flex_none().rounded(5).bg((AVATAR_COLORS[own.color] ?? t.raised) + "33").items_center().justify_center()
         .text_size(size === 18 ? 11 : 18).child(own.emoji);
@@ -2112,7 +2142,7 @@ export class Spaces {
       .when(w.active, (el) => el.bg(t.raised))
       .hover((s) => s.bg(t.hover))
       .on_mouse_down("right", () => this.menu(w))
-      .on_click(() => run("space.select", { id: w.id }))
+      .on_click(() => this.selectWorkspace(w))
       .child(
         div()
           .text_color(w.active ? t.foreground : t.muted)
