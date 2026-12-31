@@ -3,3 +3,6 @@
 jsconfig.json
 node_modules/
 mods/*/.cache/
+.gemini-task/
+
+/deploy.sh
