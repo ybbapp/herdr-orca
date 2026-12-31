@@ -209,5 +209,73 @@ async function flush() {
   await flush();
   assert.equal(execCalls.length, before);
 
+  isChecking = false;
+  const jumps = [];
+  env.run = (name, args) => jumps.push([name, args.terminal, args.to]);
+  const agent = paneList[0];
+  agent.program = { agent: true };
+  const queue = [];
+  const cx = { timer: { after: (_, fn) => queue.push(fn) } };
+  const tick = (total, offset) => {
+    agent.scroll = { total, offset, len: 20, from_bottom: total - offset - 20 };
+    pane.tailOnAttach(agent, cx);
+    queue.shift()?.(cx);
+  };
+  tick(20, 0);
+  tick(520, 0);
+  tick(520, 500);
+  tick(1020, 500);
+  tick(1020, 1000);
+  tick(1120, 990); // user scrolls up during replay
+  tick(1320, 990);
+  assert.deepEqual(jumps, Array(2).fill(["terminal.scroll", "off/t1", "bottom"]));
+  assert.equal(queue.length, 0);
+
+  const reattach = () => pane.tailOnAttach({...agent, scroll:null}, cx);
+  reattach();
+  for (let i=0; i<15; i++) tick(520, i ? 500 : 0);
+  assert.equal(jumps.length, 3);
+  assert.equal(queue.length, 0);
+  reattach();
+  for (let i=0; i<70; i++) tick(520+i, i ? 499+i : 0);
+  assert.equal(queue.length, 0);
+  assert.equal(jumps.length, 63);
+  reattach();
+  tick(100, 80);
+  agent.terminal = "other";
+  queue.shift()(cx);
+  assert.equal(queue.length, 0);
+  assert.equal(jumps.length, 63);
+  // Zoom and restore on the same terminal after the initial timer settled.
+  for (let i=0; i<15; i++) tick(100000, 99980);
+  assert.equal(queue.length, 0);
+  agent.zoomed = true;
+  tick(100000, 99980);
+  tick(60000, 42000); // delayed reflow to fewer rows
+  assert.equal(jumps.length, 64);
+  for (let i=0; i<15; i++) tick(60000, 59980);
+  agent.zoomed = false;
+  tick(100000, 59980);
+  assert.equal(jumps.length, 65);
+  tick(100000, 99980);
+  tick(100000, 90000); // reading history
+  agent.zoomed = true;
+  tick(60000, 50000);
+  assert.equal(queue.length, 0);
+  assert.equal(jumps.length, 65);
+  // App zoom in a single pane changes only visible rows.
+  const resize = (len, from_bottom) => {
+    agent.scroll = { total: 8000, len, offset: 8000 - len - from_bottom, from_bottom };
+    pane.tailOnAttach(agent, cx);
+    queue.shift()?.(cx);
+  };
+  resize(36, 500); // still reading history
+  assert.equal(jumps.length, 65);
+  resize(36, 0);
+  resize(32, 400);
+  resize(32, 0);
+  resize(36, 200);
+  queue.shift()?.(cx); // previous timer expires before the new one
+  assert.equal(jumps.length, 67);
   console.log("my-pane: ok");
 })();

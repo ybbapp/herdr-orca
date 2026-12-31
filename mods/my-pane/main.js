@@ -125,6 +125,52 @@ function ensureRemoteHome(machine, cx, matched) {
 export default class Pane extends View {
   init() { this.hovered = false; }
 
+  // Headers do not receive wheel events from the terminal body. Follow growth
+  // briefly on attach, yielding when the viewport moves back into history.
+  tailOnAttach(p, cx) {
+    if (!p.terminal || !p.scroll || !(p.program?.agent || p.status) || checking()) {
+      this.attachment = null;
+      return;
+    }
+    const previous = this.attachment;
+    const same = previous?.terminal === p.terminal;
+    const zoomed = Boolean(p.zoomed);
+    // App zoom changes the viewport height without toggling pane.zoomed.
+    const rows = p.scroll.len;
+    if (same && previous.zoomed === zoomed && previous.rows === rows) {
+      previous.atBottom = p.scroll.from_bottom === 0;
+      return;
+    }
+    // A zoom can reflow history before the header sees the new geometry.
+    // Use the last position from before the transition, in either direction.
+    const token = this.attachment = {
+      terminal: p.terminal, zoomed, rows, atBottom: p.scroll.from_bottom === 0,
+    };
+    if (same && !previous.atBottom) return;
+    let last = { ...p.scroll };
+    let remaining = 60, quiet = 0, first = true;
+    const tick = cx => {
+      if (this.attachment !== token) return;
+      const live = panes().find(x => x.pane === p.pane && x.terminal === token.terminal);
+      const now = live?.scroll;
+      if (!now || (p.focused && !live.focused)) return;
+      if (Boolean(live.zoomed) !== zoomed) return;
+      token.atBottom = now.from_bottom === 0;
+      const growth = now.total - last.total;
+      // Widening can shrink the buffer and move the offset backwards.
+      const reflow = same && (growth < 0 || now.len !== last.len);
+      if (!reflow && (now.offset < last.offset || now.from_bottom > last.from_bottom + Math.max(0, growth))) return;
+      const jump = now.from_bottom > 0 && (first || growth > 0 || reflow);
+      if (jump) run("terminal.scroll", { terminal: token.terminal, to: "bottom" });
+      if (jump) token.atBottom = true;
+      first = false;
+      quiet = growth ? 0 : quiet + 1;
+      last = jump ? { ...now, offset: now.offset + now.from_bottom, from_bottom: 0 } : { ...now };
+      if (--remaining > 0 && quiet < 12) cx.timer.after(100, tick);
+    };
+    cx.timer.after(0, tick);
+  }
+
   button(t, id, icon, command, args, tip) {
     return div()
       .id(id)
@@ -144,7 +190,8 @@ export default class Pane extends View {
     const t = theme();
     const all = panes();
     const p = all.find((x) => x.pane === props()?.pane);
-    if (!p) return div();
+    if (!p) { this.attachment = null; return div(); }
+    this.tailOnAttach(p, cx);
     const name = shared("better-sidebar.session-names")?.[p.terminal] || p.name || ((p.program?.agent || p.program?.shell) && p.program.name) || p.title || p.program?.name || "shell";
     const pic = icon(p.program, 14, t.dim);
     const st = p.status;
@@ -177,6 +224,13 @@ export default class Pane extends View {
       .when(Boolean(pic), (el) => el.child(pic))
       .child(div().flex_none().truncate().max_w(260).font_medium().text_color(t.foreground).child(name))
       .child(div().flex_1().truncate().text_color(t.dim).child(dir.text))
+      .when(Boolean(p.terminal && p.scroll?.from_bottom), el => el.child(
+        div().id("pane-tail-" + pane).flex_none().cursor_pointer().px(5).rounded(4)
+          .text_color(t.muted).hover(s => s.bg(t.hover).text_color(t.foreground))
+          .on_click((_e, cx) => {
+            cx.stop_propagation();
+            run("terminal.scroll", { terminal: p.terminal, to: "bottom" });
+          }).child("↓ 最新")))
       .when(st === "working", el => el.child(svg("mods/workspace-chrome/spinner.svg").size(12).flex_none().text_color(t.working).spin(900)))
       .when(st === "blocked", el => el.child(div().flex_none().px(6).h(18).flex().items_center().rounded(5).bg(t.blocked + "26").text_size(10.5).font_semibold().text_color(t.blocked).child("Needs you")))
       .when(st === "done", el => el.child(div().size(7).flex_none().rounded(4).bg(t.done)))
