@@ -37,6 +37,23 @@ function viewerHost(p) {
   return p.on ?? null;
 }
 
+// Herdr editor ranges are UTF-16 offsets. File positions start at one.
+function lineRange(text, line, column) {
+  let start = 0;
+  for (let i = 1; i < line; i++) {
+    const newline = text.indexOf("\n", start);
+    if (newline < 0) return null;
+    start = newline + 1;
+  }
+  let end = text.indexOf("\n", start);
+  if (end < 0) end = text.length;
+  if (text[end - 1] === "\r") end--;
+  if (!column) return { start, end };
+  for (let i = 1; i < column && start < end; i++)
+    start += text.codePointAt(start) > 0xffff ? 2 : 1;
+  return { start, end: Math.min(end, start + (text.codePointAt(start) > 0xffff ? 2 : 1)) };
+}
+
 // A plain class: main.js (the View) owns it and forwards init, render and close.
 export default class Viewer {
   init(_props, cx) {
@@ -45,7 +62,10 @@ export default class Viewer {
     if (this.activePane()) this.handle.focus();
     try { this.on = viewerHost(p); }
     catch (err) { this.error = err.message; return; }
-    this.file = p.file; this.source = false;
+    this.file = p.file;
+    this.line = p.line;
+    this.column = p.column;
+    this.source = Boolean(this.line);
     if (!this.file) { this.error = "No file to show"; return; }
     this.load(cx);
     this.watch(cx);
@@ -74,13 +94,28 @@ export default class Viewer {
   load(cx) {
     const file = this.file;
     cx.spawn(async cx => {
+      const previousCode = this.code, previousError = this.error;
       try {
+        // Check the previewable prefix on the host, including same-size edits.
+        // A failed probe falls back to a normal read, never a cached "unchanged".
+        let stamp;
+        if (this.on) {
+          try {
+            const result = await exec("sh", ["-c",
+              'test -f "$1" && head -c ' + (LIMIT * 4) + ' < "$1" | cksum', "preview", file],
+              { on: this.on, timeout: 5000 });
+            if (!result.code && result.stdout.trim()) stamp = result.stdout.trim();
+          } catch {}
+          if (this.closed || this.file !== file) return;
+          if (stamp && stamp === this.stamp && this.code && !this.error) return;
+        }
         const raw = await readTextFile(file, { on: this.on });
         if (this.closed || this.file !== file) return;
         if (raw === null) { this.error = "This file is no longer available"; return; }
         if (raw.includes("\0")) { this.error = "Binary file · no text preview"; return; }
         const text = raw.length > LIMIT ? raw.slice(0, LIMIT) + "\n… (file truncated)" : raw;
-        if (this.code && text === this.text) return;
+        this.stamp = stamp;
+        if (this.code && text === this.text) { this.error = null; return; }
         const syntax = await syntaxColors();
         if (this.closed || this.file !== file) return;
         this.code?.release();
@@ -99,8 +134,21 @@ export default class Viewer {
         this.code = EditorState.new({ language: languageFor(file), readonly: true, value: text,
           font_family: settings().font_family, font_size: 12,
           syntax });
+        if (this.line) {
+          const range = lineRange(this.code.value(), this.line, this.column);
+          if (range) this.code.set_selected_range(range);
+          else notify({ title: "File preview", body: "Line " + this.line + " is outside the preview", level: "warning" });
+          this.line = null;
+        }
       } catch { if (this.file === file) this.error = "Cannot preview this file (binary, too large, or unreadable)"; }
-      finally { if (!this.closed) cx.notify(); }
+      finally {
+        if (!this.closed && this.file === file) {
+          if (this.on) cx.timer.after(this.error ? 5000 : 2000, next => {
+            if (!this.closed && this.file === file) this.load(next);
+          });
+          if (previousCode !== this.code || previousError !== this.error) cx.notify();
+        }
+      }
     });
   }
 
@@ -181,6 +229,7 @@ export default class Viewer {
       .size_full().min_h(0).bg(t.background).text_color(t.foreground).text_size(13)
       .child(h_flex().h(36).flex_none().px(10).gap(6).items_center().border_b(1).border_color(t.border)
         .child(div().flex_1().min_w(0).truncate().text_size(12).text_color(t.dim).child(this.file ?? ""))
+        .when(Boolean(this.code && this.error && this.on), el => el.child(div().text_color(t.muted).child("Offline or unavailable · retrying")))
         .when(Boolean(this.code) && !this.truncated && /\.mdx3?$/i.test(this.file), el =>
           el.child(this.button("fow-react", "Run React ↗", t, cx => this.openReact(cx))
             .tooltip("Run trusted MDX JavaScript in your browser · dependencies from esm.sh")))

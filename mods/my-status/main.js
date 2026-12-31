@@ -1,6 +1,9 @@
 import { View, div, svg } from "gpui-kit";
 import { h_flex } from "gpui-base";
-import { spaces, panes, theme, run, window, keys, props, exec } from "herdr";
+import { spaces, panes, theme, run, window, keys, props, exec, checking, shared, setShared, readTextFile, notify } from "herdr";
+
+const TRANSFERS = "remote-file.transfers";
+const bytes = n => n >= 1048576 ? (n / 1048576).toFixed(1) + " MB" : Math.round(n / 1024) + " KB";
 
 const PR_EVERY = 60 * 1000; // ms, re-check the focused branch's PR
 const PR_FIELDS = "number,title,state,isDraft,url,closingIssuesReferences";
@@ -11,7 +14,53 @@ export default class WorkspaceStatus extends View {
     this.busy = {};
     this.key = null;
     if (props()?.part === "machine") return;
+    if (!checking()) cx.timer.every(600, cx => this.pollTransfers(cx));
     cx.timer.every(PR_EVERY, (cx) => this.fetchPr(this.target(), cx));
+  }
+
+  pollTransfers(cx) {
+    const jobs = shared(TRANSFERS) ?? [];
+    if (this.polling || !jobs.length) return;
+    this.polling = true;
+    cx.spawn(async cx => {
+      try {
+        const finished = new Set();
+        let visible = null;
+        for (const job of jobs) {
+          let info;
+          try { info = JSON.parse(await readTextFile(job.path)); } catch { /* worker starting */ }
+          const age = Date.now() - (info?.at ?? job.start);
+          if (info?.stage === "Failed" || age > 90000) {
+            notify({ title: job.name, body: info?.error || "Transfer stopped responding", level: "warning" });
+            finished.add(job.start);
+          } else if (info?.stage === "Opened" && age > 1800) {
+            finished.add(job.start);
+          } else {
+            visible = { ...job, stage: "Connecting", ...info };
+          }
+        }
+        if (finished.size) setShared(TRANSFERS, (shared(TRANSFERS) ?? []).filter(j => !finished.has(j.start)));
+        this.download = visible;
+        cx.notify();
+      } finally {
+        this.polling = false;
+      }
+    });
+  }
+
+  progress(t) {
+    const {name, host, stage, total, done, rate} = this.download;
+    const ratio = total ? Math.min(1, done / total) : 0;
+    const active = total && !["Checking", "Opened"].includes(stage);
+    const text = active ? Math.floor(100 * ratio) + "%  " + bytes(done) + " / " + bytes(total) +
+      (rate ? "  " + bytes(rate) + "/s" : "") : stage;
+    const count = (shared(TRANSFERS) ?? []).length;
+    return h_flex().id("transfer").gap(8).items_center().min_w(0).text_color(t.foreground)
+      .tooltip(host + " · " + name + " · " + stage)
+      .child(div().max_w(152).truncate().child("↓ " + name))
+      .child(div().flex_none().w(84).h(5).rounded(3).bg(t.border)
+        .child(div().w(84 * ratio).h(5).rounded(3).bg(t.accent)))
+      .child(div().flex_none().child(text + (count > 1 ? "  +" + (count - 1) : "")));
   }
 
   // The focused terminal's folder and branch, on its space's machine.
@@ -80,9 +129,10 @@ export default class WorkspaceStatus extends View {
     return h_flex().size_full().px(14).gap(16).items_center().bg(t.chrome).border_t(1).border_color(t.border).text_size(11.8).text_color(t.muted)
       .when(part !== "commands", el => el.child(label(space?.machine ? "server" : "monitor", space?.machine ?? "This computer")))
       .when(part !== "machine", el => el
+        .when(Boolean(this.download), row => row.child(this.progress(t)))
         .child(div().flex_1())
-        .when(Boolean(space?.branch), el => el.child(label("branch", space.branch)))
+        .when(!this.download && Boolean(space?.branch), el => el.child(label("branch", space.branch)))
         .child(h_flex().gap(10).items_center().children(this.prIcons(pr, t)))
-        .child(div().id("palette").text_color(t.dim).on_click(() => run("app.palette")).child(this.hint(t))));
+        .when(!this.download, row => row.child(div().id("palette").text_color(t.dim).on_click(() => run("app.palette")).child(this.hint(t)))));
   }
 }

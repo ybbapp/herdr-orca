@@ -4,6 +4,7 @@
   "link_handlers": [{ "kind": "file", "pattern": ".+" }],
   "settings": {
     "viewers": {
+      "mp4": "system-open",
       "json": "files-open-with",
       "jsonc": "files-open-with",
       "mdx": "files-open-with",

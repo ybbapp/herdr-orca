@@ -3,11 +3,19 @@ const fs = require("node:fs");
 const vm = require("node:vm");
 const config = fs.readFileSync(__dirname + "/mod.json", "utf8");
 const source = { pane: "elo/p1", terminal: "elo/t1", cwd: "/work", machine: "elo" };
-let split, warning, code = 0;
+let video, split, warning, code = 0;
+let jobs = [];
 const context = {
+  shared: () => jobs, setShared: (_, value) => jobs = value,
   appHome: () => "/app",
   readTextFile: async () => config,
-  exec: async (_, args, options) => {
+  exec: async (cmd, args, options) => {
+    if (cmd === "python3") {
+      assert.equal(options.on, null);
+      video = [...args];
+      return {code: 0, stdout: "/tmp/job.json"};
+    }
+    if (args.length === 4) return {code: /\.(pdf|weird)$/i.test(args[3]) ? 3 : code, stdout: args[3]};
     assert.equal(options.on, "elo");
     return { code, stdout: args[3].replace(/^~\//, "/home/test/") };
   },
@@ -33,6 +41,7 @@ async function click(raw, line, extra = {}) {
   await click("~/docs/a.mdx3#L4-L6",4);
   assert.equal(split.props.file, "/home/test/docs/a.mdx3");
   assert.equal(split.props.on, "elo");
+  assert.equal(split.props.line, 4);
   code = 1;
   await click("/missing");
   assert(warning && !split);
@@ -43,7 +52,24 @@ async function click(raw, line, extra = {}) {
   assert.equal(split.mod, "files-open-with");
   assert.equal(split.props.file, "/work/data/test.JSON");
   assert.equal(split.props.on, "elo");
+  await click("项目/a b$(id).MP4");
+  assert.deepEqual(video, ["/app/mods/remote-file/system_open.py", "--background", "elo", "/work/项目/a b$(id).MP4"]);
+  assert(!split);
+  assert.equal(jobs[0].host, "elo");
+  assert.equal(jobs[0].path, "/tmp/job.json");
+  await click("/work/data.weird");
+  assert.equal(jobs.length, 1);
+  assert.deepEqual(video, ["/app/mods/remote-file/system_open.py", "--background", "elo", "/work/data.weird"]);
+  assert(!split);
   source.machine = null;
+  await click("a.pdf", null, {path:"/tmp/a.pdf"});
+  assert.deepEqual(video, ["/app/mods/remote-file/system_open.py", "", "/tmp/a.pdf"]);
+  await click("movie.mp4", null, {path:"/tmp/movie.mp4"});
+  assert.deepEqual(video, ["/app/mods/remote-file/system_open.py", "", "/tmp/movie.mp4"]);
+  assert(!split);
+  await click("src/app.js:21:3", 21, {path:"/tmp/src/app.js", column:3});
+  assert.equal(split.props.line, 21);
+  assert.equal(split.props.column, 3);
   for (const ext of ["md", "markdown", "mdx", "mdx3"]) {
     const path = "/tmp/docs." + ext;
     assert.equal(await click(path, null, {path}), "handled");

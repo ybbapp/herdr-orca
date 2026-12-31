@@ -1,4 +1,4 @@
-import { appHome, exec, notify, panes, readTextFile, run } from "herdr";
+import { appHome, exec, notify, shared, setShared, panes, readTextFile, run } from "herdr";
 
 function filePath(link, source) {
   if (link.kind !== "file" || !source.pane) return null;
@@ -29,11 +29,21 @@ export async function handleLink({ link, source }) {
     if (!path) return "pass";
     const ext = /\.([^.\/]+)$/.exec(path)?.[1].toLowerCase();
     const markdown = ["md", "markdown", "mdx", "mdx3"].includes(ext);
-    const native = markdown || ext === "json" || ext === "jsonc";
-    if (!source.machine && !native) return "pass";
+    const native = (!source.machine && Boolean(link.line)) || markdown || ext === "json" || ext === "jsonc";
+
     const { viewers } = JSON.parse(await readTextFile(appHome() + "/mods/remote-file/mod.json")).settings;
     // Installed configurations predate the native viewer. Keep explicit overrides.
     let cmd = ext && Object.hasOwn(viewers, ext) ? viewers[ext] : native ? "files-open-with" : viewers["*"];
+    let resolved;
+    if (!native && !Object.hasOwn(viewers, ext)) {
+      const detect = await readTextFile(appHome() + "/mods/remote-file/detect.sh");
+      const r = await exec("sh", ["-c", detect, "remote-file", path], { on: source.machine, timeout: 8000 });
+      if (r.code === 3) cmd = "system-open";
+      else if (!source.machine) return "pass";
+      else if (r.code !== 0) throw Error("Cannot read " + path);
+      resolved = r.stdout;
+    }
+    if (cmd === "system-video") cmd = "system-open";
     // Existing installations retain the original bundled glow command.
     if (markdown && (!source.machine || JSON.stringify(cmd) === '["glow","-p","{path}"]'))
       cmd = "files-open-with";
@@ -42,15 +52,29 @@ export async function handleLink({ link, source }) {
         throw Error("Source pane closed");
       run("pane.split", { pane: source.pane, direction: "right", ...options });
     };
-    if (cmd === "files-open-with") {
-      let file = path;
-      if (source.machine) {
+    if (cmd === "files-open-with" || cmd === "system-open") {
+      let file = resolved || path;
+      if (source.machine && !resolved) {
         const result = await exec("sh", ["-c", probe, "remote-file", path, "sh"], { on: source.machine, timeout: 8000 });
         if (result.code !== 0) throw Error("Cannot read " + path);
         file = result.stdout;
       }
+      if (cmd === "system-open") {
+        if (source.machine) notify({ title: "Remote File", body: "Downloading from " + source.machine + "…" });
+        const result = await exec("python3", [appHome() + "/mods/remote-file/system_open.py", ...(source.machine ? ["--background"] : []), source.machine || "", file],
+          { on: null, timeout: 600000 });
+        if (result.code !== 0) throw Error(result.stderr.trim() || "Cannot open " + file);
+        if (source.machine && result.stdout?.trim()) {
+          const key = "remote-file.transfers";
+          const path = result.stdout.trim();
+          const jobs = shared(key) ?? [];
+          setShared(key, [...jobs.filter(j => j.path !== path),
+            { path, name: file.split("/").pop(), host: source.machine, start: Date.now() }]);
+        }
+        return "handled";
+      }
       const sourceTab = panes().find(p => p.pane === source.pane)?.tab?.split("/").pop();
-      split({ mod: "files-open-with", props: { role: "viewer", file, on: source.machine, sourceTab } });
+      split({ mod: "files-open-with", props: { role: "viewer", file, on: source.machine, sourceTab, line: link.line, column: link.column } });
       return "handled";
     }
     if (!source.machine) return "pass";

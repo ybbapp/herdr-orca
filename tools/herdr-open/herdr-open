@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import posixpath
+import re
 import shutil
 import subprocess
 import sys
@@ -20,13 +21,18 @@ def run(name, *args):
     return subprocess.check_output([exe, *args], text=True)
 
 
-def viewers():
+def app_home():
     home = Path(os.environ.get("HERDR_APP_HOME") or Path.home() / ".config/herdr-app")
-    config = home / "mods/remote-file/mod.json"
+    return home
+
+
+def viewers():
+    config = app_home() / "mods/remote-file/mod.json"
     data = json.loads(config.read_text())["settings"]["viewers"]
     for ext in (*MARKDOWN, "json", "jsonc"):
         if ext not in data or (ext in MARKDOWN and data[ext] == ["glow", "-p", "{path}"]):
             data[ext] = NATIVE
+    data.setdefault("mp4", "system-open")
     return data
 
 
@@ -59,11 +65,26 @@ def source(pane):
 
 
 def split(args, config):
-    pane, machine, tab = source(args.pane)
+    deferred = not args.pane and (args.on is not None or
+        (not os.getenv("HC_TERMINAL_ID") and os.path.isfile(os.path.expanduser(args.file))))
+    if deferred:
+        pane = machine = tab = None
+    else:
+        pane, machine, tab = source(args.pane)
     host = args.on if args.on is not None else machine
     if host == "local":
         host = None
     path = args.file
+    line, column = args.line, args.column
+    suffix = re.search(r"(?::([0-9]+)(?::([0-9]+))?|#L([0-9]+)(?:-L?[0-9]+)?)$", path)
+    if suffix and (host or not os.path.isfile(os.path.expanduser(path))):
+        path = path[:suffix.start()]
+        if line is None:
+            line = int(suffix[1] or suffix[3])
+        if column is None and suffix[2]:
+            column = int(suffix[2])
+    if (line is not None and line < 1) or (column is not None and (column < 1 or not line)):
+        raise ValueError("Use positive line and column numbers, starting at 1")
     if host:
         if not posixpath.isabs(path):
             raise ValueError("Use an absolute path for remote files")
@@ -72,12 +93,26 @@ def split(args, config):
         if not os.path.isfile(path) or not os.access(path, os.R_OK):
             raise ValueError("Cannot read " + path)
     ext = posixpath.splitext(path)[1][1:].lower()
+    if ext not in config and not line:
+        script = (app_home() / "mods/remote-file/detect.sh").read_text()
+        cmd = ["sh", "-c", script, "remote-file", path]
+        if host:
+            cmd = [shutil.which("hc") or str(Path.home() / ".local/bin/hc"), "exec", "--on", host, *cmd]
+        result = subprocess.run(cmd, stdout=subprocess.DEVNULL)
+        if result.returncode == 3:
+            return {"systemOpen": path, "host": host}
+    if deferred and config.get(ext) not in ("system-video", "system-open"):
+        pane, machine, tab = source(args.pane)
     viewer = config.get(ext, config.get("*", NATIVE) if host else NATIVE)
     if viewer is None:
         raise ValueError("Viewer disabled for ." + ext)
+    if viewer in ("system-video", "system-open"):
+        return {"systemOpen": path, "host": host}
     request = {"direction": "right", "pane": pane}
     if viewer == NATIVE:
         request.update(mod=NATIVE, props={"role": "viewer", "file": path, "on": host})
+        if line:
+            request["props"].update(line=line, column=column)
         if host == machine:
             request["props"]["sourceTab"] = tab
         else:
@@ -85,7 +120,7 @@ def split(args, config):
     elif isinstance(viewer, list) and viewer and "{path}" in viewer:
         if host != machine:
             raise ValueError("CLI viewers require a pane on the file host. Specify --pane ID")
-        request["argv"] = [s.replace("{line}", "1").replace("{column}", "1").replace("{path}", path)
+        request["argv"] = [s.replace("{line}", str(line or 1)).replace("{column}", str(column or 1)).replace("{path}", path)
                            for s in viewer]
     else:
         raise ValueError("Invalid viewer in remote-file/mod.json")
@@ -124,7 +159,9 @@ def open_column(request, dry_run):
 def main():
     parser = argparse.ArgumentParser(description=__doc__, epilog=
         "Examples: herdr-open README.md | herdr-open --on elo /tmp/report.mdx")
-    parser.add_argument("file", nargs="?")
+    parser.add_argument("file", nargs="?", help="path[:line[:column]] or path#L42")
+    parser.add_argument("-l", "--line", type=int)
+    parser.add_argument("-c", "--column", type=int)
     parser.add_argument("--on", help="file host (default: pane host, local for this computer)")
     parser.add_argument("--pane", help="source terminal pane from herdr-app ls")
     parser.add_argument("--list", action="store_true", help="show extension rules (* is remote fallback)")
@@ -135,7 +172,15 @@ def main():
         return
     if not args.file:
         parser.error("provide a file or --list")
-    print(open_column(split(args, viewers()), args.dry_run))
+    request = split(args, viewers())
+    if "systemOpen" in request:
+        if args.dry_run:
+            print(json.dumps(request, ensure_ascii=False))
+        else:
+            subprocess.run([sys.executable, str(app_home() / "mods/remote-file/system_open.py"),
+                            request["host"] or "", request["systemOpen"]], check=True)
+        return
+    print(open_column(request, args.dry_run))
 
 
 if __name__ == "__main__":
