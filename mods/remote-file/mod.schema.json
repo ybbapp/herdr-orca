@@ -1,0 +1,112 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Remote File mod.json",
+  "description": "Configuration for Remote File link handling. Viewer mappings are per-device local settings managed independently on each machine based on locally installed apps.",
+  "type": "object",
+  "properties": {
+    "$schema": {
+      "type": "string",
+      "description": "This file's schema, for editors."
+    },
+    "title": {
+      "type": "string",
+      "description": "The mod's name, as Herdr shows it."
+    },
+    "place": {
+      "enum": [
+        "left",
+        "right",
+        "top",
+        "bottom",
+        "none"
+      ],
+      "description": "Where Herdr first docks the mod."
+    },
+    "link_handlers": {
+      "type": "array",
+      "description": "Link patterns handled by this mod."
+    },
+    "settings": {
+      "type": "object",
+      "title": "Remote File",
+      "description": "Per-device local settings controlling how clicked file links open on this device.",
+      "properties": {
+        "viewers": {
+          "type": "object",
+          "title": "File viewers",
+          "description": "Per-device local setting mapping file extensions to a viewer: \"files-open-with\", \"system-open\", or a command array containing \"{path}\".",
+          "properties": {
+            "mp4": {
+              "title": "MP4 video",
+              "description": "Per-device local setting. How .mp4 files open on this device (\"system-open\" or \"files-open-with\").",
+              "type": "string",
+              "default": "system-open",
+              "x-keep-default": true
+            },
+            "json": {
+              "title": "JSON files",
+              "description": "Per-device local setting. How .json files open on this device (\"files-open-with\" or \"system-open\").",
+              "type": "string",
+              "default": "files-open-with",
+              "x-keep-default": true
+            },
+            "jsonc": {
+              "title": "JSONC files",
+              "description": "Per-device local setting. How .jsonc files open on this device (\"files-open-with\" or \"system-open\").",
+              "type": "string",
+              "default": "files-open-with",
+              "x-keep-default": true
+            },
+            "mdx": {
+              "title": "MDX files",
+              "description": "Per-device local setting. How .mdx files open on this device (\"files-open-with\" or \"system-open\").",
+              "type": "string",
+              "default": "files-open-with",
+              "x-keep-default": true
+            },
+            "mdx3": {
+              "title": "MDX3 files",
+              "description": "Per-device local setting. How .mdx3 files open on this device (\"files-open-with\" or \"system-open\").",
+              "type": "string",
+              "default": "files-open-with",
+              "x-keep-default": true
+            },
+            "md": {
+              "title": "Markdown (.md)",
+              "description": "Per-device local setting. How .md files open on this device (\"files-open-with\" or \"system-open\").",
+              "type": "string",
+              "default": "files-open-with",
+              "x-keep-default": true
+            },
+            "markdown": {
+              "title": "Markdown (.markdown)",
+              "description": "Per-device local setting. How .markdown files open on this device (\"files-open-with\" or \"system-open\").",
+              "type": "string",
+              "default": "files-open-with",
+              "x-keep-default": true
+            },
+            "*": {
+              "title": "Fallback viewer command",
+              "description": "Per-device local setting. Command arguments (comma-separated) for other remote file types. Must include \"{path}\"; supports \"{line}\" and \"{column}\".",
+              "type": "array",
+              "items": {
+                "type": "string"
+              },
+              "default": [
+                "env",
+                "LESSSECURE=1",
+                "LESS=",
+                "less",
+                "-N",
+                "+{line}g",
+                "--",
+                "{path}"
+              ],
+              "x-keep-default": true
+            }
+          }
+        }
+      }
+    }
+  }
+}

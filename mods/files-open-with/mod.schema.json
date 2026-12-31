@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "title": "Files Open With mod.json",
-  "description": "What Herdr reads from Files Open With's mod.json, and the settings it takes.",
+  "title": "Open File With mod.json",
+  "description": "Configuration for Open File With. File-opening preferences are per-device local settings managed independently on each machine based on locally installed apps.",
   "type": "object",
   "properties": {
     "$schema": {
@@ -24,12 +24,13 @@
     },
     "settings": {
       "type": "object",
-      "title": "Files Open With",
+      "title": "Open File With",
+      "description": "Per-device local settings for previewing files and opening them with apps installed on this device.",
       "additionalProperties": false,
       "properties": {
         "syntax": {
           "title": "Code colors",
-          "description": "Editor: a soft code-editor palette for light and dark. Terminal: the theme's ANSI colors. Off: plain text.",
+          "description": "Per-device local setting. Choose how code syntax is highlighted on this device: Editor uses a balanced palette for light and dark themes, Terminal uses ANSI colors, and Off shows plain text.",
           "enum": [
             "editor",
             "terminal",

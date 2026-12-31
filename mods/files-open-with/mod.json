@@ -1,1 +1,5 @@
-{ "place": "none", "cloned_from": { "name": "files", "version": "0.1.11" } }
+{
+  "title": "Open File With",
+  "place": "none",
+  "cloned_from": { "name": "files", "version": "0.1.11" }
+}
