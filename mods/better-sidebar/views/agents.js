@@ -9,6 +9,7 @@ import {
   agents,
   openOverlay,
   terminals,
+  machines,
   panes,
   focused,
   spaces,
@@ -88,9 +89,13 @@ export const agentTreeForRender = renderBatch(() => {
   const adopted = shared(ADOPT_KEY);
   const all = applyAdopted(raw, adopted, shown);
   const missing = new Map();
-  const live = new Set(raw.filter(t => t.state === "live").map(t => t.address));
+  const states = new Map(raw.map(t => [t.address, t.state]));
+  const offline = new Set(machines().filter(m => m.name && m.layout === "unavailable").map(m => m.name));
   for (const [child, parent] of Object.entries(adopted ?? {})) {
-    if (!live.has(parent) || live.has(child) || shown.has(child)) continue;
+    // A missing link on a reachable host can be an exited or pruned shell.
+    const host = terminalMachine(child);
+    if (states.get(parent) !== "live" || states.has(child) || shown.has(child)) continue;
+    if (!offline.has(host) || terminalMachine(parent) === host) continue;
     if (!missing.has(parent)) missing.set(parent, []);
     missing.get(parent).push(child);
   }
