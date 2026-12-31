@@ -27,5 +27,7 @@ export async function readProjects(on, dir) {
   if (doc?.version !== 1 || !record(doc.projects) || !Object.entries(doc.projects).every(([root, s]) => root.startsWith("/") && valid(s)))
     throw Error("Invalid project-settings.json. Check the file on the project machine.");
   const disk = doc.projects;
-  return { disk, projects: on == null ? { ...legacy(null), ...disk } : disk };
+  // Outside Git, identity belongs to a workspace rather than a directory.
+  const workspaceIcons = record(doc.workspaceIcons) ? doc.workspaceIcons : {};
+  return { disk, workspaceIcons, projects: on == null ? { ...legacy(null), ...disk } : disk };
 }

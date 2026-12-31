@@ -22,6 +22,10 @@
 - The sidebar reads files with Herdr's native API every three seconds and on changes to the connected machines or menu queue. Remote home discovery is cached. Only writes require Python 3 with POSIX file locking on the owner. Writers compare the original contents under lock and atomically replace the file. Conflicts retry from fresh data. Failed reads and invalid files are never treated as permission to overwrite them.
 - The shared `better-sidebar.pin-requests` queue survives popup closure and restarts. The sidebar acknowledges completed requests by ID and timestamp. The `better-sidebar.pin-order` menu mirror is local to each client.
 
+### Workspace icons outside Git
+
+- Choose Workspace icon… from the workspace menu. The owner stores `workspaceIcons` in `project-settings.json` by bare workspace ID. Two workspaces in one directory can have different icons. Automatic clears the override. Git checkouts still use project settings.
+
 ### Project settings across devices
 
 - Project Settings and New Worktree now read the project owner's `~/.config/herdr-app/data/project-settings.json`. Projects are keyed by main checkout path on that machine. Identical paths on two machines keep separate settings. The list and pinned shortcuts share the owner's display name and icon, including custom Paddock images cached locally.

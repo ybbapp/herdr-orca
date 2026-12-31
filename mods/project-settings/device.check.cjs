@@ -59,6 +59,18 @@ async function test() {
   await Promise.all(jobs.splice(0));
   assert.equal(display[key("lab")].name, "owner");
   assert.equal(display[key("lab")].setup, undefined);
+  const sheep = { kind: "emoji", emoji: "🐑", color: "ansi2" };
+  const prior = (await readProjects("lab", home("lab"))).disk;
+  await writeProject("lab", "herdr", null, sheep, true);
+  await assert.rejects(writeProject("lab", "herdr", null, { ...sheep, emoji: "🐕" }, true), /changed/);
+  await assert.rejects(writeProject("lab", "lab/herdr", null, sheep, true), /Invalid/);
+  const saved = await readProjects("lab", home("lab"));
+  assert.deepEqual(saved.workspaceIcons, { herdr: sheep });
+  assert.deepEqual(saved.disk, prior);
+  assert.deepEqual((await readProjects(null, home(null))).workspaceIcons, {});
+  await writeProject("lab", "herdr", sheep, null, true);
+  assert.deepEqual((await readProjects("lab", home("lab"))).workspaceIcons, {});
+  console.log("PASS workspace icon save, conflict, owner isolation, reset and unchanged project settings");
   const calls = [];
   env.run = (...args) => calls.push(args);
   env.spaces = () => [];

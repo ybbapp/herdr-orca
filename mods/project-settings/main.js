@@ -25,6 +25,7 @@ export default class ProjectSettings extends View {
   init(_props, cx) {
     this.space = spaces().find((s) => s.id === props()?.space);
     this.machine = this.space?.machine ?? null;
+    this.iconOnly = props()?.iconOnly === true;
     this.project = undefined; // { main, name, gh } | null when not in git
     this.agents = [];
     const field = (placeholder) => { const s = InputState.new({ placeholder }); s.on("change", (_e, cx) => cx.notify()); return s; };
@@ -50,6 +51,22 @@ export default class ProjectSettings extends View {
     cx.spawn(async (cx) => {
       const folder = this.space && place(this.space);
       const top = folder && (await exec("git", ["rev-parse", "--path-format=absolute", "--git-common-dir"], { cwd: folder, on: this.machine }).catch(() => null));
+      if (this.iconOnly) {
+        if (!this.space || !top || top.code === 0) {
+          this.loadError = "Workspace changed or unavailable. Reopen the menu.";
+          return cx.notify();
+        }
+        try {
+          const dir = this.machine ? (await exec("printenv", ["HOME"], { on: this.machine, timeout: 5000 })).stdout.trim() : home();
+          const { workspaceIcons } = await readProjects(this.machine, dir);
+          const id = this.machine ? this.space.id.slice(this.machine.length + 1) : this.space.id;
+          this.original = workspaceIcons[id];
+          this.fill({ icon: this.original });
+          if (!this.original) this.color = shared("space.colors")?.[this.space.id] ?? "ansi6";
+          this.project = { name: this.space.name, main: id, gh: folder };
+        } catch (e) { this.loadError = String(e.message ?? e); }
+        return cx.notify();
+      }
       if (top?.code !== 0) { this.project = null; return cx.notify(); }
       const common = top.stdout.trim(), main = common.replace(/\/\.git\/?$/, "");
       const url = (await exec("git", ["remote", "get-url", "origin"], { cwd: main, on: this.machine }).catch(() => null))?.stdout?.trim() ?? "";
@@ -79,6 +96,7 @@ export default class ProjectSettings extends View {
       this.members = members;
       cx.notify();
     });
+    if (this.iconOnly) return;
     cx.spawn(async (cx) => {
       this.agents = (await knownAgents({ on: this.machine }).catch(() => [])).filter((a) => a.installed);
       cx.notify();
@@ -123,7 +141,8 @@ export default class ProjectSettings extends View {
     cx.notify();
     cx.spawn(async cx => {
       try {
-        await writeProject(this.machine, this.project.main, this.original, remove ? {} : next);
+        if (this.iconOnly) await writeProject(this.machine, this.project.main, this.original, next.icon ?? null, true);
+        else await writeProject(this.machine, this.project.main, this.original, remove ? {} : next);
       } catch (e) {
         this.saving = false;
         notify({ title: "Project settings not saved", body: String(e.message ?? e), level: "warning" });
@@ -265,22 +284,27 @@ export default class ProjectSettings extends View {
           .when(members !== null, (e) => e.child(danger("ps-remove-confirm", "Remove project", (cx) => this.save(cx, true), true))))));
   }
 
+  iconRow(t) {
+    return this.row(t, this.iconOnly ? "Workspace icon" : "Project icon", this.iconOnly ? "Only this workspace" : "Automatic: picked image, GitHub avatar or repo logo", v_flex().gap(8)
+          .child(this.pills(t, "ps-icon", ICONS, this.icon, (v) => { this.icon = v; }))
+          .when(this.icon === "emoji", (el) => el.child(this.input(t, "ps-emoji", this.f.emoji, 90)))
+          .when(this.icon !== "auto", (el) => el.child(h_flex().gap(6).children(Object.entries(COLORS).map(([k, hex]) =>
+            div().id(`ps-color-${k}`).size(22).rounded(11).cursor_pointer().bg(hex).border_2().border_color(k === this.color ? t.foreground : t.popover)
+              .on_click((_e, cx) => { this.color = k; cx.notify(); }))))));
+  }
+
   render() {
     const t = theme(), p = this.project;
     const body = p === undefined ? div().text_color(t.muted).child(this.loadError ?? "Reading the project…")
       : p === null ? div().text_color(t.muted).child("This space isn't in a Git repository, so it has no project settings.")
+      : this.iconOnly ? v_flex().child(this.preview(t)).child(this.iconRow(t))
       : v_flex()
         .child(this.preview(t))
         .when(Boolean(this.old), el => el.child(this.row(t, "Old settings on this screen", "Review the paths and script before saving to " + this.machine,
           this.button(t, "ps-import", "Load old settings", cx => { this.fill(this.old); this.old = null; cx.notify(); }))))
         .child(this.section(t, "IDENTITY"))
         .child(this.row(t, "Display name", "Shown in the sidebar", this.input(t, "ps-name", this.f.name)))
-        .child(this.row(t, "Project icon", "Automatic: picked image, GitHub avatar or repo logo", v_flex().gap(8)
-          .child(this.pills(t, "ps-icon", ICONS, this.icon, (v) => { this.icon = v; }))
-          .when(this.icon === "emoji", (el) => el.child(this.input(t, "ps-emoji", this.f.emoji, 90)))
-          .when(this.icon !== "auto", (el) => el.child(h_flex().gap(6).children(Object.entries(COLORS).map(([k, hex]) =>
-            div().id(`ps-color-${k}`).size(22).rounded(11).cursor_pointer().bg(hex).border_2().border_color(k === this.color ? t.foreground : t.popover)
-              .on_click((_e, cx) => { this.color = k; cx.notify(); })))))))
+        .child(this.iconRow(t))
         .child(this.section(t, "WORKTREES"))
         .child(this.row(t, "Default worktree base", "New branches start from it", this.input(t, "ps-base", this.f.base)))
         .child(this.row(t, "Worktree location", "Folder new worktrees go in", h_flex().gap(8)
@@ -299,7 +323,7 @@ export default class ProjectSettings extends View {
         .child(this.removal(t));
     return v_flex().id("project-settings").size_full().bg(t.popover).text_size(13).text_color(t.foreground)
       .child(h_flex().h(52).flex_none().px(20).items_center().border_b(1).border_color(t.border)
-        .child(div().flex_1().text_size(16).font_semibold().child(this.machine ? "Project settings · " + this.machine : "Project settings"))
+        .child(div().flex_1().text_size(16).font_semibold().child((this.iconOnly ? "Workspace icon" : "Project settings") + (this.machine ? " · " + this.machine : "")))
         .child(div().text_size(11.5).text_color(t.dim).child("Esc")))
       .child(div().id("ps-body").flex_1().min_h(0).overflow_y_scrollbar().px(20).py(16).child(body))
       .child(h_flex().h(60).flex_none().px(20).gap(8).items_center().justify_end().border_t(1).border_color(t.border)

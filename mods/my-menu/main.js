@@ -152,7 +152,8 @@ function items(p, git) {
       return [
         ...(tg.id ? [[pinned(tg.id) ? "Unpin workspace" : "Pin workspace", "pin-space", { id: tg.id }]] : []),
         ["Rename", "space.rename", { id: tg.id }],
-        ...(git ? [["Project settings…", "project-settings", { space: tg.id }]] : []),
+        ...(git ? [["Project settings…", "project-settings", { space: tg.id }]]
+          : git === null && tg.id ? [["Workspace icon…", "project-settings", { space: tg.id, iconOnly: true }]] : []),
         ...(git ? [["New worktree", "worktree", { space: tg.id, action: "new" }], ["Open worktree", "worktree", { space: tg.id, action: "open" }]] : []),
         // hibernate mod: stop a space's programs (on this computer or another machine), or start them again.
         // better-sidebar's folders: a repo files with its worktrees, any other space by itself.
@@ -189,8 +190,9 @@ function menuIcon(it) {
   return `mods/workspace-chrome/${name}.svg`;
 }
 
-// The key bound to a command, for the hint on the right.
-function shortcut(name, args) {
+// Show the exact clipboard value for terminal IDs, otherwise the key binding.
+function menuHint(name, args) {
+  if (name === "copy-terminal-id") return args.terminal;
   // `pane.split:right` binds pane.split with { direction: "right" }.
   const value = args && Object.values(args)[0];
   const k = keys().find((b) => b.section === "global" && (b.action === name || b.action === `${name}:${value}`));
@@ -200,7 +202,7 @@ function shortcut(name, args) {
 export default class Menu extends View {
   init(_props, cx) {
     this.at = 0;
-    this.git = null;
+    this.git = undefined;
     this.handle = cx.focus_handle();
     this.handle.focus();
     const p = props();
@@ -225,7 +227,7 @@ export default class Menu extends View {
     const folder = space && place(space);
     if (folder)
       cx.spawn(async (cx) => {
-        this.git = await checkout(folder, space.machine).catch(() => null);
+        this.git = await checkout(folder, space.machine).catch(() => undefined);
         cx.notify();
       });
   }
@@ -235,7 +237,7 @@ export default class Menu extends View {
     if (!it) return;
     closeOverlay(props()?.overlay);
     // Remove uses my-worktree's restyled confirm.
-    if (it[1] === "project-settings") openOverlay({ mod: "project-settings", kind: "dialog", width: 660, height: 700, props: it[2] });
+    if (it[1] === "project-settings") openOverlay({ mod: "project-settings", kind: "dialog", width: 660, height: it[2].iconOnly ? 350 : 700, props: it[2] });
     else if (it[1] === "worktree" && it[2].action === "remove") openOverlay({ mod: "my-worktree", kind: "dialog", width: 460, height: 350, props: it[2] });
     // New and open use the Create worktree dialog (new-worktree); open starts on its Branch tab.
     else if (it[1] === "worktree") openOverlay({ mod: "new-worktree", kind: "dialog", width: 560, height: 780, props: { space: it[2].space, ...(it[2].action === "open" ? { mode: "branch" } : {}) } });
@@ -393,7 +395,7 @@ export default class Menu extends View {
             .on_click((_e, cx) => this.choose(i, cx))
             .child(svg(menuIcon(it)).size(14).flex_none().text_color(t.muted))
             .child(div().flex_1().child(it[0]))
-            .child(div().text_size(11).text_color(t.dim).child(shortcut(it[1], it[2])))),
+            .child(div().text_size(11).text_color(t.dim).child(menuHint(it[1], it[2])))),
         ),
       );
   }

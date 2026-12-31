@@ -15,12 +15,21 @@ with open(path+'.lock', 'a') as lock:
     if doc.get('version') != 1 or not isinstance(doc.get('projects'), dict):
         sys.exit('Invalid project settings file')
     items = doc['projects']
-    root, expected, value = json.loads(sys.argv[1])
-    if not root.startswith('/') or any(not k.startswith('/') or not isinstance(v, dict) for k,v in items.items()):
+    root, expected, value, workspace = json.loads(sys.argv[1])
+    if any(not k.startswith('/') or not isinstance(v, dict) for k,v in items.items()):
         sys.exit('Invalid project settings')
+    if workspace:
+        items = doc.setdefault('workspaceIcons', {})
+        if not isinstance(items, dict) or not root or '/' in root:
+            sys.exit('Invalid workspace icon settings')
+    elif not root.startswith('/'):
+        sys.exit('Invalid project path')
     if items.get(root) != expected and items.get(root) != value:
         sys.exit('Project settings changed. Reopen to review the latest version.')
-    items[root] = value
+    if workspace and value is None:
+        items.pop(root, None)
+    else:
+        items[root] = value
     data = json.dumps(doc, ensure_ascii=False).encode()
     if len(data) > 1048576: sys.exit('Project settings exceed 1 MiB')
     tmp = tempfile.NamedTemporaryFile(dir=folder, delete=False)
@@ -34,7 +43,7 @@ with open(path+'.lock', 'a') as lock:
         if os.path.exists(tmp.name): os.unlink(tmp.name)
 `;
 
-export async function writeProject(on, root, expected, next) {
-  const r = await exec("python3", ["-c", UPDATE, JSON.stringify([root, expected ?? null, next])], { on, timeout: 10000 });
+export async function writeProject(on, root, expected, next, workspace = false) {
+  const r = await exec("python3", ["-c", UPDATE, JSON.stringify([root, expected ?? null, next, workspace])], { on, timeout: 10000 });
   if (r.code !== 0) throw Error(r.stderr?.trim() || "Could not save project settings.");
 }

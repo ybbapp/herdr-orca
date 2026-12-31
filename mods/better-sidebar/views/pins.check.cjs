@@ -107,6 +107,7 @@ host.readTextFile = async (f, { on } = {}) => {
   if (f.endsWith("/data/project-settings.json")) {
     return JSON.stringify({
       version: 1,
+      workspaceIcons: i ? { s0: { kind: "emoji", emoji: "🐑", color: "ansi2" } } : {},
       projects: { "/tmp/Beta": { icon: { kind: "emoji", emoji: i ? "🐳" : "🌲" } } },
     });
   }
@@ -237,47 +238,45 @@ async function test() {
   state["better-sidebar.space-folder-paths"] = { s0: "wdgt", s1: "wdgt" };
   draw();
   assert.deepEqual(railIds("workspaces"), [
-    "rail-host-workspaces", "rail-group-workspaces|wdgt", "workspace-rail-s0", "workspace-rail-s2",
-    "rail-host-workspaces:" + remote, "rail-group-workspaces:" + remote + "|wdgt", "workspace-rail-s1",
+    "rail-host-workspaces", "workspace-rail-s0", "rail-folder-divider-workspaces-s2", "workspace-rail-s2",
+    "rail-host-workspaces:" + remote, "workspace-rail-s1",
   ]);
   const remoteHost = "rail-host-workspaces:" + remote;
-  const remoteFolder = "rail-group-workspaces:" + remote + "|wdgt";
-  click(find(remoteFolder));
-  draw();
   click(find(remoteHost));
   draw();
-  find(remoteHost);
   find("workspace-rail-s0");
-  assert(!railIds("workspaces").includes(remoteFolder));
-  click(find(remoteHost));
-  draw();
-  find(remoteFolder);
   assert(!railIds("workspaces").includes("workspace-rail-s1"));
-  click(find(remoteFolder));
+  click(find(remoteHost));
   draw();
   find("workspace-rail-s1");
   data[1].machine = null;
-  state["better-sidebar.space-folder-paths"] = { s0: "wdgt", s1: "wdgt/mono" };
+  state["better-sidebar.space-folder-paths"] = { s0: "wdgt", s1: "wdgt/mono", s2: "wdgt/mono" };
   draw();
-  assert.equal(find("rail-group-workspaces|wdgt/mono").kids.at(-1), "M");
+  assert.deepEqual(railIds("workspaces"), [
+    "workspace-rail-s0", "rail-folder-divider-workspaces-s1", "workspace-rail-s1", "workspace-rail-s2",
+  ]);
   assert.equal(op(find("workspace-rail-s1"), "ml"), undefined);
-  click(find("rail-group-workspaces|wdgt/mono"));
-  draw();
-  find("workspace-rail-s0");
-  assert(!ids(tree).includes("workspace-rail-s1"));
-  click(find("rail-group-workspaces|wdgt"));
-  draw();
-  assert(!ids(tree).includes("workspace-rail-s0"));
-  delete state["better-sidebar.space-folder-paths"];
+  state["better-sidebar.space-folder-paths"] = { s0: "wdgt/mono" };
   click(find("rail-agents"));
+  draw();
+  assert(!ids(tree).includes("workspace-rail-agents"));
   liveAgents = ["working", "blocked"].map((status, i) => ({
     address: "test" + i, space: "s" + i, status, app: "codex", program: { icon: "codex.png" },
   }));
   draw();
   assert.equal(find("workspace-rail-working-s0").kids[0].args[0], "codex.png");
-  assert.deepEqual(railIds("agents"), ["rail-group-blocked", "workspace-rail-blocked-s1", "rail-group-working", "workspace-rail-working-s0"]);
+  assert.equal(find("workspace-rail-working-s0").kids[1].kids[0], "Alpha");
+  assert.equal(find("workspace-rail-blocked-s1").kids[1].kids[0], "Beta");
+  assert.equal(find("rail-group-blocked").kids.at(-1).kids[0], "Action");
+  assert.deepEqual(railIds("agents"), ["rail-group-blocked", "workspace-rail-blocked-s1",
+    "rail-divider-working", "rail-group-working", "workspace-rail-working-s0"]);
+  assert(!railIds("agents").includes("workspace-rail-s2"));
+  assert.equal(find("workspace-rail-blocked-s1").kids[2].kids[0].kids[0], "!");
+  assert.equal(op(find("workspace-rail-working-s0").kids[2].kids[0], "spin"), 900);
   liveAgents.push({ address: "test2", space: "s1", status: "working", app: "codex", pane: "p2" });
   draw();
+  find("rail-folder-divider-working-s1");
+  delete state["better-sidebar.space-folder-paths"];
   click(find("workspace-rail-working-s1"));
   assert.equal(calls.at(-1)[1].pane, "p2");
   click(find("rail-group-working"));
@@ -356,17 +355,25 @@ async function test() {
   assert.equal(terminalReads, 1);
   assert(busy());
   assert.equal(spinsIn(find("space-s1")), 1);
-  state["better-sidebar.adopted"] = { "lab/gone": "a" };
+  state["better-sidebar.adopted"] = { "lab/gone": "a", "lab/exited": "a", "local-gone": "a" };
+  liveTerminals.push({address:"lab/exited", state:"finished"});
+  connected = true;
   liveAgents.push({address:"lab/rest", space:"s1", tab:"rest", status:"idle", since:Date.now()-172800000, app:"codex"});
   draw();
+  const hasOffline = () => walk(find("sa-a")).some(n => n.kids.some(k => typeof k === "string" && k.startsWith("Offline")));
+  assert(!hasOffline());
+  available = false;
+  draw();
   assert(walk(find("sa-a")).some(n => n.kids.includes("Offline · 1")));
+  available = true;
   assert(!ids(tree).includes("sa-sleep-s1"));
   assert.equal(op(find("sa-lab/rest"), "size"), 24);
   liveTerminals.push({address:"lab/gone", state:"live", status:"idle"});
   draw();
   assert(!walk(find("sa-a")).some(n => n.kids.includes("Offline · 1")));
   find("sa-sub-lab/gone");
-  liveTerminals.pop();
+  liveTerminals.splice(-2);
+  connected = false;
   liveAgents.pop();
   delete state["better-sidebar.adopted"];
   draw();
@@ -555,6 +562,11 @@ async function test() {
   assert.deepEqual(disk(1), { s0: 200, s1: 400, s2: 2 });
   console.log("PASS deferred v1 migration, tombstone, existing times, chronological merge, same short IDs");
   const shortcut = "workspace-pin-lab/s0";
+  // Remote s0 and s1 share a directory. Local s0 shares the id only.
+  assert.equal(find(shortcut).kids[0].kids[0], "🐑");
+  assert.equal(op(find(shortcut).kids[0], "bg"), "#3fae6a33");
+  for (const id of ["lab/s1", "s0"]) assert.notEqual(find("workspace-pin-" + id).kids[0].kids[0], "🐑");
+  console.log("PASS non-Git workspace icon isolated by owner and id, green preserved");
   const remoteKey = JSON.stringify(["lab", "/tmp/Beta"]);
   app.sidebar.spaces.git[remoteKey] = {
     repo: JSON.stringify(["lab", "/tmp/Beta/.git"]),
@@ -590,11 +602,28 @@ async function test() {
   click(merged);
   assert.equal(calls.at(-1)[1].id, "s1");
   assert.equal(state["better-sidebar.global-workspace"], "Beta");
+  data[0].active = false;
+  data[3].active = true;
   width = 76;
   draw();
   click(find("workspace-rail-lab/s0"));
   assert.equal(state["better-sidebar.global-workspace"], null);
   assert.equal(calls.at(-1)[1].id, "lab/s0");
+  const original = data[3].tabs[0];
+  original.active = false;
+  data[3].tabs.unshift({ id: "lab/new", active: true, name: "New" });
+  draw();
+  click(find("workspace-pin-s1"));
+  assert.equal(calls.at(-2)[1].id, "lab/s0");
+  assert.equal(calls.at(-1)[0], "tab.select");
+  assert.equal(calls.at(-1)[1].id, original.id);
+  data[3].tabs.pop();
+  click(find("workspace-pin-s1"));
+  assert.equal(calls.at(-1)[1].id, "s1");
+  data[3].tabs = [original];
+  original.active = true;
+  data[3].active = false;
+  data[0].active = true;
   width = 280;
   data[3].name = oldName;
   delete app.sidebar.spaces.git[remoteKey];

@@ -14,11 +14,15 @@ export function watchProjects(cx) {
       pending.set(on, stamp);
       cx.spawn(async cx => {
         try {
-          const { projects, disk } = await readProjects(on, await machineHome(on));
+          const { projects, disk, workspaceIcons } = await readProjects(on, await machineHome(on));
           if (pending.get(on) !== stamp) return;
           const next = {};
           for (const [root, { name, icon }] of Object.entries(projects))
             next[JSON.stringify([on, root])] = { name, icon };
+          for (const [id, icon] of Object.entries(workspaceIcons)) {
+            if (id && !id.includes("/") && (icon?.kind === "letter" || (icon?.kind === "emoji" && typeof icon.emoji === "string")))
+              next[JSON.stringify([on, "space", id])] = { icon };
+          }
           let changed = false;
           for (const key of Object.keys(settings)) {
             if (JSON.parse(key)[0] === on && !next[key]) { delete settings[key]; changed = true; }

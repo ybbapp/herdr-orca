@@ -1957,25 +1957,33 @@ export class Spaces {
     const paths = shared("better-sidebar.space-folder-paths") ?? {};
     const folds = this.railFolds ??= {};
     const rows = [];
-    const header = (key, label, title, color, folder) => {
-      rows.push(h_flex().id("rail-group-" + key).flex_none().relative().w(40).h(22)
+    const statusLabels = { blocked: "Action", working: "Busy", done: "Done", idle: "Idle", sleep: "Sleep" };
+    const header = (key, title, color) => {
+      rows.push(h_flex().id("rail-group-" + key).flex_none().relative().w(60).h(22)
         .items_center().justify_center().rounded(6)
-        .cursor_pointer().tooltip(title).text_color(color).text_size(12).font_medium()
-        .bg(folder ? t.chrome : t.selected).hover(s => s.bg(t.hover))
+        .cursor_pointer().tooltip(title).text_color(color).font_medium().hover(s => s.bg(t.hover))
         .on_click((_e, cx) => { folds[key] = !folds[key]; cx.notify(); })
-        .child(div().absolute().left(1).top(6).child(Icon(folds[key] ? "chevron-right" : "chevron-down", 10)))
-        .child(Array.from(label.trim())[0]?.toUpperCase() ?? "•"));
+        .when(folds[key], el => el.child(div().absolute().left(1).top(6).child(Icon("chevron-right", 10))))
+        .child(div().mx(3).text_color(color).text_size(11).child(statusLabels[key])));
     };
     const draw = (entries, status) => {
-      for (const entry of entries) {
-        if (entry.kind === "folder") {
-          header(entry.key, entry.label, entry.path + " · " + entry.members.length, t.muted, true);
-          if (!folds[entry.key]) draw(entry.rows, status);
-        } else {
+      // Separate adjacent folder runs only, never the first item under a host or status.
+      let previous;
+      const visit = (items, path) => {
+        for (const entry of items) {
+          if (entry.kind === "folder") {
+            visit(entry.rows, entry.path);
+            continue;
+          }
           const { w, agent } = entry.agent;
+          if (previous !== undefined && previous !== path)
+            rows.push(div().id("rail-folder-divider-" + (status ?? tab) + "-" + w.id)
+              .flex_none().w(32).h(1).bg(t.border));
+          previous = path;
           rows.push(button(w, 0, status, agent));
         }
-      }
+      };
+      visit(entries, "");
     };
     const groups = new Map();
     for (const w of items) {
@@ -2002,17 +2010,14 @@ export class Spaces {
         const label = host ?? "local";
         const key = host === null ? tab : tab + ":" + encodeURIComponent(host);
         if (hosts.length > 1) {
-          const rule = () => div().flex_1().h(1).bg(t.border);
           const hostKey = "rail-host-" + key;
           const folded = folds[hostKey];
-          rows.push(h_flex().id(hostKey).w(60).h(22).flex_none().items_center().gap(2)
+          rows.push(h_flex().id(hostKey).w(60).h(22).flex_none().items_center().justify_center().gap(2)
             .rounded(5).cursor_pointer().hover(s => s.bg(t.hover))
             .tooltip(label + " · " + groups.get(host).length)
             .on_click((_e, cx) => { folds[hostKey] = !folded; cx.notify(); })
-            .child(rule())
             .child(Icon(folded ? "chevron-right" : "chevron-down", 10).text_color(t.muted))
-            .child(div().max_w(38).truncate().text_size(11).text_color(t.muted).child(label))
-            .child(rule()));
+            .child(div().max_w(48).truncate().text_size(11).text_color(t.muted).child(label)));
           if (folded) continue;
         }
         draw(folderEntries(groups.get(host), key, paths, () => 0, folds, false, true), null);
@@ -2021,16 +2026,36 @@ export class Spaces {
       for (const [status, rank] of Object.entries(RANK)) {
         const members = groups.get(rank);
         if (!members) continue;
-        header(status, SECTION[rank], SECTION[rank] + " · " + members.length, tone(t, status), false);
+        if (rows.length) rows.push(div().id("rail-divider-" + status).flex_none().w(56).h(1).my(2).bg(t.border));
+        header(status, SECTION[rank] + " · " + members.length, t[status] ?? t.dim);
         if (!folds[status]) draw(folderEntries(members, status, paths, () => 0, folds, false, true), status);
       }
     }
     return rows;
   }
 
+  // Keep each display's global selection separate from per-host navigation.
+  pinSelection(name) {
+    this.pinSelections ??= new Map();
+    if (!this.pinSelections.has(name)) {
+      let saved;
+      try { saved = JSON.parse(localStorage.getItem("pin.tab." + name) ?? "null"); } catch {}
+      this.pinSelections.set(name, saved);
+    }
+    return this.pinSelections.get(name);
+  }
+
   selectWorkspace(w, global = false) {
+    const saved = global && this.pinSelection(w.name);
+    const members = saved && spaces().filter(x => x.name === w.name);
+    const owner = members?.length > 1 && members.find(x => x.id === saved.space &&
+      x.tabs.some(t => t.id === saved.tab) &&
+      (!x.machine || machines().find(m => m.name === x.machine)?.online !== false));
     setShared("better-sidebar.global-workspace", global ? w.name : null);
-    run("space.select", { id: w.id });
+    run("space.select", { id: owner ? owner.id : w.id });
+    if (owner && !owner.tabs.some(t => t.id === saved.tab && t.active)) {
+      run("tab.select", { id: saved.tab });
+    }
   }
 
   workspaceBar(t, liveAgents, ids, width, tab = null, rankOf = null) {
@@ -2052,6 +2077,16 @@ export class Spaces {
     if (!items.length) return null;
     const checkouts = indexCheckouts(all, this.renderPanes ?? panes()).bySpace;
     const globalName = shared("better-sidebar.global-workspace");
+    if (!tab && groups.get(globalName)?.length > 1) {
+      const owner = groups.get(globalName).find(x => x.active);
+      const active = owner?.tabs.find(t => t.active);
+      const saved = this.pinSelection(globalName);
+      if (active && (saved?.space !== owner.id || saved?.tab !== active.id)) {
+        const next = { space: owner.id, tab: active.id };
+        this.pinSelections.set(globalName, next);
+        localStorage.setItem("pin.tab." + globalName, JSON.stringify(next));
+      }
+    }
     // Use projectOf's machine-aware lookup even when the Agents tab is
     // showing and no workspace list frame exists.
     const style = { spaceList: all, checkouts, settings: this.projectSettings, colors: shared("space.colors") ?? {} };
@@ -2065,7 +2100,8 @@ export class Spaces {
         const selected = members?.length > 1 ? globalName === w.name && members.some(x => x.active) : w.active;
         const g = this.git[checkouts.get(w.id).key];
         const name = shownName(w, g, style.settings);
-        const box = h_flex().id(`workspace-${status ? "rail-" + status : tab ? "rail" : "pin"}-${w.id}`).relative().flex_none().size(Math.min(40, width - 6)).rounded(9)
+        const box = (agent ? v_flex().w(56).h(46).gap(2) : h_flex().size(Math.min(40, width - 6)))
+          .id(`workspace-${status ? "rail-" + status : tab ? "rail" : "pin"}-${w.id}`).relative().flex_none().rounded(9)
           .when(moving, el => {
             const { x, y } = pinPosition(i, width);
             return el.absolute().left(x).top(y);
@@ -2076,9 +2112,13 @@ export class Spaces {
           .on_click(() => agent?.pane ? run("pane.focus", { pane: agent.pane }) : this.selectWorkspace(w, !tab))
           .on_mouse_down("right", () => this.menu(w))
           .child(agent
-            ? programIcon(agent.program, 24, t.foreground) ?? Icon("terminal", 22).text_color(t.muted)
-            : this.avatar(w, t, g, style, 28));
-        return this.badges(box, status ? { top: status, working: status === "working" } : members ? tally(liveAgents, members.map(x => x.id)) : spaceActivity(liveAgents, w.id), t);
+            ? programIcon(agent.program, 21, t.foreground) ?? Icon("bot", 20).text_color(t.muted)
+            : this.avatar(w, t, g, style, 28))
+          .when(Boolean(agent), el => el.child(div().max_w(50).truncate().text_size(11).font_medium()
+            .text_color(w.active ? t.foreground : t.muted).child(name.split("/").filter(Boolean).pop() || name)));
+        if (agent) return box.child(h_flex().absolute().right(1).top(1).size(14)
+          .items_center().justify_center().child(statusMark(t, status, true)));
+        return this.badges(box, members ? tally(liveAgents, members.map(x => x.id)) : spaceActivity(liveAgents, w.id), t);
     };
     const buttons = tab ? this.railRows(items, tab, liveAgents, rankOf, button, t)
       : items.map((w, i) => button(w, i));

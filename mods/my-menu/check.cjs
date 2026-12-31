@@ -30,6 +30,14 @@ paneList = [
   { pane: "p3", tab: "t1", terminal: null, focused: false },
 ];
 terminalList = [];
+for (const [tab, target, expected] of [
+  ["pane", { pane: "p1" }, "t19v"],
+  ["pane", { pane: "p2" }, "elm/t19v"],
+  ["tab", { id: "t1" }, "elm/t19v"],
+]) {
+  const [, command, args] = context.getItems({ tab, target }).find(item => item[1] === "copy-terminal-id");
+  assert.equal(context.menuHint(command, args), expected);
+}
 assert.equal(copy(context.getItems({ tab: "tab", target: { id: "t1" } })), "elm/t19v", "tab menu chooses focused remote pane with prefix intact");
 assert.equal(copy(context.getItems({ tab: "pane", target: { pane: "p1", terminal: "t19v" } })), "t19v", "pane menu keeps local ID bare");
 focus = { pane: "p1" };
