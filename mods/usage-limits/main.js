@@ -1,5 +1,5 @@
 // Usage limits: every Claude Code / Codex / Antigravity limit window in the status bar, and one
-// panel when the pointer rests on the Remaining / Used word: the details, and behind ⚙ the
+// panel when the pointer rests on the Used word: the details, and behind ⚙ the
 // checkboxes to choose what shows. The percentages, session numbers and today's API spend
 // do not open it. Spend (local magpie only) is read-only on other machines.
 //
@@ -11,7 +11,7 @@ import { HoverCard, h_flex, v_flex } from "gpui-base";
 import { exec, focused, machines, theme, props, shared, setShared, appHome, readTextFile, writeTextFile, checking } from "herdr";
 import { PROVIDERS } from "./providers/index.js";
 import { compactBarWidth, panelOnEnter } from "./lib/view.js";
-import { effectivePrefs, isMachineShown, isOnBar, isShown, toggleMachine, toggleOnBar, toggleProvider, toggleShowBars, toggleShowRemaining, toggleShowResetTime, toggleShowSpend, toggleWindow } from "./lib/prefs.js";
+import { effectivePrefs, isMachineShown, isOnBar, isShown, toggleMachine, toggleOnBar, toggleProvider, toggleShowBars, toggleShowResetTime, toggleShowSpend, toggleWindow } from "./lib/prefs.js";
 import { parseSession, sessionOnBar, sessionView } from "./lib/session.js";
 import { coerceSpend, formatCost, isSpendCurrent, parseSpend, spendCard, visibleLocalSpend } from "./lib/spend.js";
 import { nextState } from "./lib/state.js";
@@ -36,8 +36,7 @@ const SESSION_EVERY = 10 * 1000;  // ms, at most this often on hover
 const AGENTS = { "claude-code": "claude", codex: "codex" }; // Herdr's app name → session.sh
 const PANEL_W = 360;
 const PANEL_BAR_W = 96;
-// The percent column fits "100%", or "100% left" when showing what remains.
-const PCT_W = { used: 40, remaining: 66 };
+const PCT_W = 40;
 const SESSION_BAR_W = 60;
 const LEFT_W = 48;                // the time-left column in the panel
 const PANEL_OPEN_DELAY = 350;     // ms, so passing over the bar doesn't flash it
@@ -397,14 +396,14 @@ export default class UsageLimits extends View {
       .when(left, (e) => e.justify_start()).when(!left, (e) => e.justify_end())
       .bg(t.chrome).border_t(1).border_color(t.border).text_size(11.8).text_color(t.muted)
       .on_size_change((size, cx) => { this.width = size.width; cx.notify(); });
-    // The full panel opens only on the Remaining / Used word. The percentages,
+    // The full panel opens only on the Used word. The percentages,
     // session numbers and spend already say enough and do not open it.
     // Hide the word when every shown machine is spend-only; the empty gauge keeps it.
     const showLimitLabel = bar.empty || bar.machines.some((m) => m.groups.length > 0);
-    const label = div().id("ul-remaining").flex_none().px(4).py(2).rounded(4).text_color(t.dim)
+    const label = div().id("ul-used").flex_none().px(4).py(2).rounded(4).text_color(t.dim)
       .hover((s) => s.bg(t.hover))
       .on_hover((on, cx) => this.hover(on, cx))
-      .child(prefs.showRemaining ? "Remaining" : "Used");
+      .child("Used");
     const showBars = prefs.showBars && compactBarWidth(bar, numbersWidth, true) <= this.width - 70;
     const metrics = h_flex().id("ul-metrics").gap(14).items_center().flex_none();
     if (numbers.length) {
@@ -424,7 +423,7 @@ export default class UsageLimits extends View {
         metrics.child(section);
       });
     }
-    const panel = machineCardModels(st, active, now(), undefined, prefs.showRemaining, this.spend, prefs);
+    const panel = machineCardModels(st, active, now(), undefined, this.spend, prefs);
     // With no CLI installed there are no limits to show, so settings are all there is.
     const body = this.panel === "settings" || panel.empty ? this.settings(!panel.empty, cx, t) : this.limits(panel, t);
     const cooling = this.cooling();
@@ -469,7 +468,7 @@ export default class UsageLimits extends View {
         .when(r.hint != null, (e) => e.tooltip(r.hint))
         .child(div().flex_1().min_w(0).truncate().text_color(t.muted).child(r.long))
         .child(usageBar(PANEL_BAR_W, r.fill, r.tick, levelColor(r.level, t), t))
-        .child(div().w(this.prefs().showRemaining ? PCT_W.remaining : PCT_W.used).flex_none().flex().justify_end().whitespace_nowrap().text_color(textColor(r.level, r.percent, t)).child(r.percent))
+        .child(div().w(PCT_W).flex_none().flex().justify_end().whitespace_nowrap().text_color(textColor(r.level, r.percent, t)).child(r.percent))
         .child(div().w(LEFT_W).flex_none().flex().justify_end().whitespace_nowrap().text_size(11).text_color(t.dim).child(r.left)))
       .when(r.detail !== "", (e) => e.child(div().text_size(11).text_color(t.dim).truncate().child(r.detail)));
   }
@@ -624,8 +623,6 @@ export default class UsageLimits extends View {
         () => save(toggleShowResetTime(this.prefs())), t))
       .child(this.check("opt-bars", prefs.showBars, [div().text_color(t.foreground).child("Show bars")],
         () => save(toggleShowBars(this.prefs())), t))
-      .child(this.check("opt-remaining", prefs.showRemaining, [div().text_color(t.foreground).child("Show remaining instead of used")],
-        () => save(toggleShowRemaining(this.prefs())), t))
       .child(div().h(1).bg(t.border).flex_none())
       .child(v_flex().gap(1)
         .child(div().font_semibold().pb(3).child("This session"))

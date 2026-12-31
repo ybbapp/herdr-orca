@@ -85,7 +85,6 @@ function remoteViewPrefs(snapshot, viewerPrefs) {
     shownWindows: snapshot?.prefs?.shownWindows ?? [],
     showResetTime: viewerPrefs.showResetTime,
     showBars: viewerPrefs.showBars,
-    showRemaining: viewerPrefs.showRemaining,
     sessionOnBar: [],
   };
 }
@@ -94,7 +93,13 @@ function shownSpend(spend, now) {
   return isSpendCurrent(spend, now) ? coerceSpend(spend) : null;
 }
 
-// Bar model grouped by machine: this computer first, then connected remotes by name.
+// Local always leads. Remote totals sort ascending, missing totals last.
+function bySpend(a, b) {
+  if (a.remote !== b.remote) return a.remote ? 1 : -1;
+  if (!a.spend || !b.spend) return Number(!!b.spend) - Number(!!a.spend);
+  return a.spend.costUsd - b.spend.costUsd;
+}
+
 // A machine with no subscription windows still appears when it has today's API spend.
 export function machineBarModels(localStates, remoteSnapshots, viewerPrefs, now, providers = PROVIDERS, localSpend = null) {
   const list = [];
@@ -111,14 +116,14 @@ export function machineBarModels(localStates, remoteSnapshots, viewerPrefs, now,
     const remoteSpend = shownSpend(snap.spend, now);
     if (!model.empty || remoteSpend) list.push({ id: name, label: name, remote: true, groups: model.groups, spend: remoteSpend });
   }
-  return { machines: list, empty: list.length === 0 };
+  return { machines: list.sort(bySpend), empty: list.length === 0 };
 }
 
 // Hover panel grouped by machine: shows everything published by each machine (ignoring hiddenMachines).
 // Pass viewerPrefs so this computer's spend switch hides local spend here too. Remotes are unaffected.
-export function machineCardModels(localStates, remoteSnapshots, now, providers = PROVIDERS, remaining = false, localSpend = null, viewerPrefs = null) {
+export function machineCardModels(localStates, remoteSnapshots, now, providers = PROVIDERS, localSpend = null, viewerPrefs = null) {
   const list = [];
-  const local = cardModel(localStates ?? {}, now, providers, remaining);
+  const local = cardModel(localStates ?? {}, now, providers);
   const spend = viewerPrefs ? visibleLocalSpend(localSpend, viewerPrefs, now) : shownSpend(localSpend, now);
   if (!local.empty || spend) list.push({ id: null, label: "This computer", remote: false, groups: local.groups, spend });
 
@@ -126,9 +131,9 @@ export function machineCardModels(localStates, remoteSnapshots, now, providers =
   for (const name of names) {
     const snap = remoteSnapshots[name];
     if (!snap) continue;
-    const model = cardModel(snap.states, now, providers, remaining);
+    const model = cardModel(snap.states, now, providers);
     const remoteSpend = shownSpend(snap.spend, now);
     if (!model.empty || remoteSpend) list.push({ id: name, label: name, remote: true, groups: model.groups, spend: remoteSpend });
   }
-  return { machines: list, empty: list.length === 0 };
+  return { machines: list.sort(bySpend), empty: list.length === 0 };
 }

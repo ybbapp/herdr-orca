@@ -71,3 +71,11 @@ PY
 ```
 
 输出应至少包含 `global`、`terminal`、`layout:orca` 三段；`cmd-t` 为 `tab.new`，`layout:orca` 的 `cmd-n` 仍为 `my-tabs.new-space`。
+
+## 跨设备设计
+
+**整个项目默认本地优先。跨设备展示、排序和默认选择都先考虑当前设备，保留用户明确指定的远程目标。**
+- 2026-12-29：`b1cda12` 的 Global Workspace 合并同名工作区，优先选中本机并将本机 Tab 排在前面。
+- 2026-12-29：`mods/usage-limits/lib/sync.js` 按消费全局排序，导致 elm 的 $0.13 排在本机 $206.2+ 前。底栏与悬浮详情改为仅在远程设备之间按消费排序。
+- 检查方式：运行 `node mods/my-tabs/check.cjs && node mods/usage-limits/check.cjs`，确认远程先返回或消费更低时，本机仍排第一。
+- Seen 1×（2026-12-29）

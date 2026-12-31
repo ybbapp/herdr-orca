@@ -3,12 +3,17 @@
 // Window: { id, short, long, percent (0–100), resetsAt (epoch s | null), durationSec (s | null), barDefault?: false }
 // Report: { status: "ok" | "unavailable" | "error", message, plan, observedAt (epoch s), source, windows }
 
+// Reserve 100% for an exhausted limit, even when 99.9% rounds up.
+export function usedPercent(value) {
+  return value >= 100 ? 100 : Math.max(0, Math.min(99, Math.round(value)));
+}
+
 export function makeWindow({ id, short, long, percent, resetsAt = null, durationSec = null, barDefault = true }) {
   return {
     id,
     short,
     long: long ?? short,
-    percent: Math.round(Number(percent)),
+    percent: usedPercent(percent),
     resetsAt: resetsAt == null ? null : Math.floor(Number(resetsAt)),
     durationSec,
     ...(barDefault === false ? { barDefault: false } : {}),

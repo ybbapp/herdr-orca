@@ -14,7 +14,6 @@ const normalize = (p) => ({
   hiddenMachines: [...(p?.hiddenMachines ?? [])],
   showResetTime: p?.showResetTime === true,
   showBars: p?.showBars !== false,
-  showRemaining: p?.showRemaining === true,
   showSpend: p?.showSpend !== false,
   sessionOnBar: [...(p?.sessionOnBar ?? [])],
 });
@@ -59,10 +58,6 @@ export function toggleShowResetTime(prefs) {
 
 export function toggleShowBars(prefs) {
   return { ...normalize(prefs), showBars: !prefs.showBars };
-}
-
-export function toggleShowRemaining(prefs) {
-  return { ...normalize(prefs), showRemaining: !prefs.showRemaining };
 }
 
 export function toggleShowSpend(prefs) {

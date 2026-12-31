@@ -2,20 +2,29 @@
 import { timeLeft, resetIn, level, pace, ago } from "./format.js";
 import { isShown } from "./prefs.js";
 import { spendBarWidth } from "./spend.js";
+import { usedPercent } from "./report.js";
 import { PROVIDERS } from "../providers/index.js";
+
+// Normalize older snapshots too. Keep expired windows after live readings.
+function orderedWindows(windows, now) {
+  const rank = (w) => w.resetsAt != null && w.resetsAt <= now ? Infinity : w.percent;
+  return windows.filter((w) => Number.isFinite(w.percent))
+    .map((w) => ({ ...w, percent: usedPercent(w.percent) }))
+    .sort((a, b) => rank(a) - rank(b));
+}
 
 const STALE_AFTER = 15 * 60; // s
 
 // text is the full reading; brief is what's left when the bar runs out of room:
 // an amber or red window keeps its time, a calm one gives it up.
-export function segmentView(w, now, showResetTime = false, remaining = false) {
+export function segmentView(w, now, showResetTime = false) {
   if (w.resetsAt != null && w.resetsAt <= now) {
     return { id: w.id, short: w.short, text: "—", brief: "—", compact: "—", level: "ok", fill: 0, tick: null, expired: true };
   }
   const lv = level(w.percent);
   const countdown = w.resetsAt != null ? resetIn(w.resetsAt - now) : "";
   const left = w.resetsAt != null ? ` · ${timeLeft(w.resetsAt - now)}` : "";
-  const shown = remaining ? 100 - w.percent : w.percent;
+  const shown = w.percent;
   const elapsed = pace(w, now)?.elapsed ?? null;
   const brief = `${shown}%${lv !== "ok" ? left : ""}`;
   return {
@@ -29,7 +38,7 @@ export function segmentView(w, now, showResetTime = false, remaining = false) {
       : `${shown}% ${w.short}`,
     level: lv,
     fill: Math.min(1, Math.max(0, shown / 100)),
-    tick: elapsed == null ? null : remaining ? 1 - elapsed : elapsed,
+    tick: elapsed == null ? null : elapsed,
     expired: false,
   };
 }
@@ -39,33 +48,32 @@ const cap = (s) => s.charAt(0).toUpperCase() + s.slice(1);
 const VERDICT = { "on pace": "you're on pace", ahead: "you're using it up too fast", under: "you have room to spare" };
 
 // What the tick means, in this limit's own numbers. No tick, nothing to explain.
-function tickHint(percent, p, remaining) {
+function tickHint(percent, p) {
   if (!p) return null;
-  if (remaining) return `Tick: ${Math.round((1 - p.elapsed) * 100)}% of the time is left.\nYou have ${100 - percent}% left, so ${VERDICT[p.verdict]}.`;
   return `Tick: ${Math.round(p.elapsed * 100)}% of the time has passed.\nYou've used ${percent}%, so ${VERDICT[p.verdict]}.`;
 }
 
-function cardRow(w, now, remaining = false) {
+function cardRow(w, now) {
   if (w.resetsAt != null && w.resetsAt <= now) {
     return { id: w.id, long: w.long, percent: "—", level: "ok", fill: 0, tick: null, hint: null, left: "", detail: "reset, waiting for a new reading" };
   }
   const p = pace(w, now);
-  const shown = remaining ? 100 - w.percent : w.percent;
+  const shown = w.percent;
   return {
     id: w.id,
     long: w.long,
-    percent: remaining ? `${shown}% left` : `${shown}%`,
+    percent: `${shown}%`,
     level: level(w.percent),
     fill: Math.min(1, Math.max(0, shown / 100)),
-    tick: p == null ? null : remaining ? 1 - p.elapsed : p.elapsed,
-    hint: tickHint(w.percent, p, remaining),
+    tick: p == null ? null : p.elapsed,
+    hint: shown === 100 ? "Limit reached. No quota left for this window." : tickHint(w.percent, p),
     left: w.resetsAt != null ? timeLeft(w.resetsAt - now) : "",
     detail: "",
   };
 }
 
 // The hover panel: everything known. What's hidden is hidden from the bar only.
-export function cardModel(states, now, providers = PROVIDERS, remaining = false) {
+export function cardModel(states, now, providers = PROVIDERS) {
   const groups = [];
   for (const p of providers) {
     const { report = null, lastGood = null, installed = null } = states[p.id] ?? {};
@@ -75,13 +83,13 @@ export function cardModel(states, now, providers = PROVIDERS, remaining = false)
       g.plan = report.plan ? cap(report.plan) : null;
       g.status = `updated ${ago(report.observedAt, now)}`;
       g.dim = now - report.observedAt > STALE_AFTER;
-      g.rows = report.windows.map((w) => cardRow(w, now, remaining));
+      g.rows = orderedWindows(report.windows, now).map((w) => cardRow(w, now));
     } else if (report) {
       g.status = report.message ?? report.status;
       g.failed = true;
       g.dim = true;
       g.age = lastGood ? `Last reading ${ago(lastGood.observedAt, now)}` : null;
-      g.rows = (lastGood?.windows ?? []).map((w) => cardRow(w, now, remaining));
+      g.rows = orderedWindows(lastGood?.windows ?? [], now).map((w) => cardRow(w, now));
     }
     if (g.rows.length === 0) continue;
     groups.push(g);
@@ -111,9 +119,9 @@ export function barModel(states, prefs, now, providers = PROVIDERS) {
       mark = "!";
       source = st.lastGood;
     }
-    const segments = (source?.windows ?? [])
+    const segments = orderedWindows(source?.windows ?? [], now)
       .filter((w) => isShown(prefs, p.id, w.id, w.barDefault !== false))
-      .map((w) => segmentView(w, now, prefs.showResetTime, prefs.showRemaining));
+      .map((w) => segmentView(w, now, prefs.showResetTime));
     if (segments.length === 0) continue;
     const dim = mark === "!" || (source != null && now - source.observedAt > STALE_AFTER);
     groups.push({ providerId: p.id, name: p.name, icon: p.icon, mark, dim, segments });

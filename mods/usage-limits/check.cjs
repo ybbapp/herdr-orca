@@ -71,31 +71,42 @@ const { pathToFileURL } = require("node:url");
   assert.equal(bar.groups[0].icon, "icons/antigravity.svg");
   assert.deepEqual(
     bar.groups[0].segments.map((s) => s.compact),
-    ["84%(4h)", "48%(6d)"],
+    ["16%(4h)", "52%(6d)"],
   );
 
   // Opting a 3P window back in via Settings shows it on the bar; toggling again hides it.
   const optedIn = toggleWindow(prefs, "agy", "3p-5h", false);
   assert.deepEqual(
     barModel(states, optedIn, now, [agyMod.default]).groups[0].segments.map((s) => s.compact),
-    ["84%(4h)", "48%(6d)", "75% 3P 5h"],
+    ["16%(4h)", "25% 3P 5h", "52%(6d)"],
   );
   assert.deepEqual(
     barModel(states, toggleWindow(optedIn, "agy", "3p-5h", false), now, [agyMod.default]).groups[0].segments.map((s) => s.compact),
-    ["84%(4h)", "48%(6d)"],
+    ["16%(4h)", "52%(6d)"],
   );
 
-  const card = cardModel(states, now, [agyMod.default], true);
+  const card = cardModel(states, now, [agyMod.default]);
   assert.equal(card.groups[0].name, "Antigravity");
   assert.deepEqual(
     card.groups[0].rows.map((r) => [r.long, r.percent]),
     [
-      ["Gemini · 5-hour", "84% left"],
-      ["Gemini · Weekly", "48% left"],
-      ["Claude & GPT · 5-hour", "75% left"],
-      ["Claude & GPT · Weekly", "100% left"],
+      ["Claude & GPT · Weekly", "0%"],
+      ["Gemini · 5-hour", "16%"],
+      ["Claude & GPT · 5-hour", "25%"],
+      ["Gemini · Weekly", "52%"],
     ],
   );
+
+  const { makeWindow } = await import("./lib/report.js");
+  const limits = [101, 99.9, -1, 100, 0].map((percent, id) =>
+    makeWindow({ id, short: "5h", percent, resetsAt: id === 4 ? now : null }));
+  const full = { agy: { report: { ...report, windows: limits } } };
+  const segments = barModel(full, prefs, now, [agyMod.default]).groups[0].segments;
+  const rows = cardModel(full, now, [agyMod.default]).groups[0].rows;
+  assert.deepEqual(rows.map(r => r.percent), ["0%", "99%", "100%", "100%", "—"]);
+  assert.deepEqual(segments.map(s => s.fill), [0, 0.99, 1, 1, 0]);
+  assert.equal(segments[2].level, "hot");
+  assert.match(rows[2].hint, /Limit reached/);
 
   // 2b. Providers with no data are hidden from both bar and card; providers with lastGood stay visible.
   const claudeStub = { id: "claude", name: "Claude", icon: "icons/claude.svg" };
@@ -116,7 +127,7 @@ const { pathToFileURL } = require("node:url");
   const mixedBar = barModel(mixedStates, prefs, now, [claudeStub, codexStub, agyMod.default]);
   assert.deepEqual(mixedBar.groups.map((g) => g.providerId), ["codex"]);
   assert.equal(mixedBar.groups[0].mark, "!");
-  const mixedCard = cardModel(mixedStates, now, [claudeStub, codexStub, agyMod.default], true);
+  const mixedCard = cardModel(mixedStates, now, [claudeStub, codexStub, agyMod.default]);
   assert.deepEqual(mixedCard.groups.map((g) => g.providerId), ["codex"]);
 
   // 3. Single-group response omits redundant group prefix in long labels and accepts pretty JSON.
@@ -203,8 +214,8 @@ const { pathToFileURL } = require("node:url");
     [null, "elo", "vps"],
   );
   // elo hides 3P on bar by default; vps opted 3P into its own shared visibility.
-  assert.deepEqual(multiBar.machines[1].groups[0].segments.map((s) => s.compact), ["60%(3h)"]);
-  assert.deepEqual(multiBar.machines[2].groups[0].segments.map((s) => s.compact), ["60%(3h)", "90% 3P 5h"]);
+  assert.deepEqual(multiBar.machines[1].groups[0].segments.map((s) => s.compact), ["40%(3h)"]);
+  assert.deepEqual(multiBar.machines[2].groups[0].segments.map((s) => s.compact), ["10% 3P 5h", "40%(3h)"]);
 
   // Viewer hiding a remote machine hides it from bar only, keeping hover card complete.
   const hideElo = toggleMachine(prefs, "elo");
@@ -213,7 +224,7 @@ const { pathToFileURL } = require("node:url");
     [null, "vps"],
   );
   assert.deepEqual(
-    machineCardModels(states, remoteMap, now, [agyMod.default], true).machines.map((m) => m.id),
+    machineCardModels(states, remoteMap, now, [agyMod.default]).machines.map((m) => m.id),
     [null, "elo", "vps"],
   );
 
@@ -374,16 +385,27 @@ const { pathToFileURL } = require("node:url");
   assert.ok(spendMixedBar.machines[0].groups.length > 0);
   assert.equal(spendMixedBar.machines[0].spend.calls, 7);
 
+  const totals = {
+    alpha: { ...spendOnly.elo, spend: { ...spend, costUsd: 10 } },
+    beta: { ...spendOnly.elo, spend: { ...spend, costUsd: 2 } },
+  };
+  for (const model of [
+    machineBarModels({}, totals, prefsOn, at, [], spend),
+    machineCardModels({}, totals, at, [], spend, prefsOn),
+  ]) {
+    assert.deepEqual(model.machines.map((m) => m.id), [null, "beta", "alpha"], "local first regardless of spend, then remotes by cost");
+  }
+
   const hiddenRemote = machineBarModels({}, spendOnly, toggleMachine(prefsOn, "elo"), at, []);
   assert.equal(hiddenRemote.empty, true, "hiddenMachines hides the remote bar, spend included");
-  const hiddenCard = machineCardModels({}, spendOnly, at, [], false, null, prefsOn);
+  const hiddenCard = machineCardModels({}, spendOnly, at, [], null, prefsOn);
   assert.deepEqual(hiddenCard.machines.map((m) => m.id), ["elo"]);
   assert.equal(hiddenCard.machines[0].spend.costUsd, 5.25);
 
   const localOffBar = machineBarModels({}, spendOnly, prefsOff, at, [], spend);
   assert.deepEqual(localOffBar.machines.map((m) => m.id), ["elo"], "the local switch does not hide a remote's published spend");
   assert.equal(localOffBar.machines[0].spend.costUsd, 5.25);
-  const localOffCard = machineCardModels({}, spendOnly, at, [], false, spend, prefsOff);
+  const localOffCard = machineCardModels({}, spendOnly, at, [], spend, prefsOff);
   assert.equal(localOffCard.machines[0].id, "elo");
   assert.equal(localOffCard.machines.find((m) => m.id == null), undefined);
 
