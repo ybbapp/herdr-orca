@@ -1,0 +1,76 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Multica Inbox mod.json",
+  "description": "Configuration and notification settings for the Multica Inbox status-bar mod.",
+  "type": "object",
+  "properties": {
+    "$schema": {
+      "type": "string",
+      "description": "This file's JSON schema, for editor validation and hints."
+    },
+    "title": {
+      "type": "string",
+      "description": "The mod's display name in Herdr."
+    },
+    "place": {
+      "enum": ["left", "right", "top", "bottom", "none"],
+      "description": "Where Herdr first docks the mod."
+    },
+    "overlay": {
+      "type": "object",
+      "description": "Default popup overlay options.",
+      "properties": {
+        "kind": {
+          "type": "string",
+          "enum": ["popup"],
+          "description": "Overlay presentation style."
+        },
+        "width": {
+          "type": "number",
+          "description": "Popup width in logical pixels."
+        },
+        "height": {
+          "type": "number",
+          "description": "Fallback popup height in logical pixels before dynamic sizing."
+        }
+      }
+    },
+    "settings": {
+      "type": "object",
+      "title": "Multica Inbox",
+      "description": "Notification channels and multi-machine sync preferences.",
+      "properties": {
+        "toast": {
+          "type": "boolean",
+          "title": "Herdr Toast",
+          "description": "Show in-app toast banners in Herdr for new unread messages.",
+          "default": true
+        },
+        "desktop": {
+          "type": "boolean",
+          "title": "macOS notifications",
+          "description": "Send native macOS banners, preferring Herdr Notifier.app and falling back to terminal-notifier.",
+          "default": true
+        },
+        "shareInbox": {
+          "type": "boolean",
+          "title": "Share local inbox",
+          "description": "Write unread titles, summaries, timestamps, and links to data/multica-inbox.json for connected Herdr machines.",
+          "default": true
+        },
+        "showRemote": {
+          "type": "boolean",
+          "title": "Show remote inboxes",
+          "description": "Display read-only inbox snapshots from connected Herdr machines.",
+          "default": true
+        },
+        "notifyRemote": {
+          "type": "boolean",
+          "title": "Remote notifications",
+          "description": "Alert locally for new messages from connected machines using enabled channels. Remote messages are never forwarded to webhooks.",
+          "default": false
+        }
+      }
+    }
+  }
+}

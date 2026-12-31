@@ -196,8 +196,7 @@
           "content": {
             "mod": "usage-limits",
             "props": {
-              "align": "left",
-              "showRemaining": true
+              "align": "left"
             }
           },
           "size": {
@@ -229,16 +228,6 @@
           }
         },
         {
-          "id": "live-ports",
-          "type": "block",
-          "content": {
-            "mod": "live-ports"
-          },
-          "size": {
-            "px": 64
-          }
-        },
-        {
           "id": "status",
           "type": "block",
           "content": {
@@ -250,6 +239,22 @@
           "size": {
             "px": 120
           }
+        },
+        {
+          "id": "live-ports",
+          "type": "block",
+          "content": {
+            "mod": "live-ports"
+          },
+          "size": {
+            "px": 64
+          }
+        },
+        {
+          "id": "multica-inbox",
+          "type": "block",
+          "content": { "mod": "multica-inbox" },
+          "size": { "px": 64 }
         }
       ],
       "size": {
