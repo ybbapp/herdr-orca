@@ -1,7 +1,11 @@
 import { View, div, image, svg } from "gpui-kit";
 import { h_flex, v_flex, ScrollHandle, Scrollbar } from "gpui-base";
-import { checking, exec, home, machines, appHome, writeTextFile, readTextFile, props, window, theme, notify, openOverlay, settings, nextCommand, run } from "herdr";
-import { INITIAL_VISIBLE, LOAD_STEP, AGENT_CACHE_TTL, ISSUE_CACHE_TTL, AVATAR_RETRY_COOLDOWN, ACTIVE_ISSUE_LIMIT, POPUP_SIZE, appInboxUrl, avatarInitial, parseAvatar, avatarCacheRelPath, avatarCacheFile, agentAvatarMap, normalizeStatus, workspaces, messages, diff, payload, remoteSnapshot, mergedEntries, projectTabs, filterByProject, unreadCount, planInboxSections, paginateInbox, shouldLoadMore, relativeTime, syncedAgo, channelSummary, formatError, popupHeight, overlayHeight, actionKey } from "./inbox.js";
+import { checking, exec, home, machines, appHome, writeTextFile, readTextFile, props, window, theme, notify, openOverlay, closeOverlay, shared, setShared, settings, nextCommand, run } from "herdr";
+import { INITIAL_VISIBLE, LOAD_STEP, AGENT_CACHE_TTL, ISSUE_CACHE_TTL, AVATAR_RETRY_COOLDOWN, ACTIVE_ISSUE_LIMIT, POPUP_SIZE, appInboxUrl, avatarInitial, parseAvatar, avatarCacheRelPath, avatarCacheFile, agentAvatarMap, normalizeStatus, workspaces, messages, diff, payload, remoteSnapshot, mergedEntries, projectTabs, filterByProject, unreadCount, planInboxSections, paginateInbox, shouldLoadMore, relativeTime, syncedAgo, channelSummary, formatError, suppressionKey, pruneSuppressed, applySuppression, popupHeight, actionKey } from "./inbox.js";
+
+const KEY_BOTTOM_POPUP = "orca.bottom-popup";
+const KEY_SUPPRESSED = "multica-inbox.suppressed";
+const STORAGE_SUPPRESSED = "multica-inbox.suppressed:v1";
 
 const invoke = (bin, args) => exec(bin, args, { timeout: 10000 });
 async function json(bin, args) {
@@ -70,7 +74,7 @@ function statusLabel(status) {
 export default class Inbox extends View {
   init(_, cx) {
     const p = props() ?? {};
-    this.popup = p.view === "popup";
+    this.popup = p.view === "popup" || p.view === "dialog" || Boolean(p.overlay);
     this.panel = p.panel || "inbox"; // "inbox" | "info"
     this.selectedProject = p.project || "all";
     this.rows = p.rows || [];
@@ -83,6 +87,7 @@ export default class Inbox extends View {
     this.app = p.app || "";
     this.options = p.options || null;
     this.viewportHeight = p.viewportHeight || 0;
+    this.width = 0;
     this.visibleLimit = INITIAL_VISIBLE;
     this.expandedIssues = new Set();
     this.collapsedExpanded = false;
@@ -102,8 +107,90 @@ export default class Inbox extends View {
     this.poll(cx);
     cx.timer.every(20000, cx => this.poll(cx));
     cx.spawn(async cx => {
-      for (;;) if (await nextCommand() === "refresh") this.poll(cx);
+      for (;;) {
+        const cmd = await nextCommand();
+        if (cmd === "refresh") this.poll(cx);
+        else if (cmd === "open") this.open();
+        else if (cmd === "cycle-panel") this.cyclePanel();
+      }
     });
+  }
+
+  close() {
+    try { this.scroll?.release?.(); } catch {}
+    try { this.infoScroll?.release?.(); } catch {}
+    this.scroll = null;
+    this.infoScroll = null;
+    if (!this.popup) return;
+    const myOverlay = props()?.overlay;
+    const cur = shared(KEY_BOTTOM_POPUP);
+    if (cur?.overlayId && myOverlay && cur.overlayId === myOverlay) {
+      setShared(KEY_BOTTOM_POPUP, { ...cur, active: null, overlayId: null });
+    }
+  }
+
+  loadSuppressed() {
+    const s = shared(KEY_SUPPRESSED);
+    if (s && typeof s === "object" && !Array.isArray(s)) return s;
+    let parsed = {};
+    try {
+      const raw = localStorage.getItem(STORAGE_SUPPRESSED);
+      if (raw) {
+        const obj = JSON.parse(raw);
+        if (obj && typeof obj === "object" && !Array.isArray(obj)) parsed = obj;
+      }
+    } catch {}
+    setShared(KEY_SUPPRESSED, parsed);
+    return parsed;
+  }
+
+  saveSuppressed(map) {
+    const clean = map && typeof map === "object" && !Array.isArray(map) ? map : {};
+    try { localStorage.setItem(STORAGE_SUPPRESSED, JSON.stringify(clean)); } catch {}
+    setShared(KEY_SUPPRESSED, clean);
+    return clean;
+  }
+
+  suppressNotification(n, cx) {
+    if (!n || !n.id) return;
+    const key = suppressionKey(n);
+    const cur = this.loadSuppressed();
+    if (Object.prototype.hasOwnProperty.call(cur, key)) return;
+    this.saveSuppressed({ ...cur, [key]: Date.now() });
+    cx?.notify?.();
+  }
+
+  clearSuppressed(cx) {
+    this.saveSuppressed({});
+    cx?.notify?.();
+  }
+
+  reconcileSuppressed() {
+    if (!this.ready && !this.remotes.length) return;
+    const cur = this.loadSuppressed();
+    if (!Object.keys(cur).length) return;
+    const rawEntries = mergedEntries(this.ready, this.rows, this.remotes, this.syncedAt);
+    const next = pruneSuppressed(cur, rawEntries, Date.now());
+    if (JSON.stringify(next) !== JSON.stringify(cur)) {
+      this.saveSuppressed(next);
+    }
+  }
+
+  cyclePanel() {
+    const cur = shared(KEY_BOTTOM_POPUP) ?? {};
+    if (!cur.active) {
+      if (cur.overlayId) closeOverlay(cur.overlayId);
+      setShared(KEY_BOTTOM_POPUP, { ...cur, active: "usage", last: "usage", overlayId: null });
+      run("usage-limits.open", {});
+      return;
+    }
+    if (cur.active === "usage") {
+      if (cur.overlayId) closeOverlay(cur.overlayId);
+      this.open();
+      return;
+    }
+    if (cur.overlayId) closeOverlay(cur.overlayId);
+    setShared(KEY_BOTTOM_POPUP, { ...cur, active: null, overlayId: null });
   }
 
   async syncRemote(cx) {
@@ -129,6 +216,7 @@ export default class Inbox extends View {
         } catch { return; }
       }));
       this.remotes = groups.filter(Boolean);
+      this.reconcileSuppressed();
       cx.notify();
     } finally { this.syncing = false; }
   }
@@ -346,6 +434,7 @@ export default class Inbox extends View {
           this.error = formatError(lastErr || "No workspace data returned.");
         }
         this.rows = rows.sort((a, b) => (b.time || "").localeCompare(a.time || ""));
+        this.reconcileSuppressed();
         for (const n of fresh) this.deliver(n);
       } catch (e) {
         this.ready = false;
@@ -362,6 +451,7 @@ export default class Inbox extends View {
   }
 
   deliver(n) {
+    if (Object.prototype.hasOwnProperty.call(this.loadSuppressed(), suppressionKey(n))) return;
     if (n.host) {
       if (this.options.notifyRemote !== true) return;
       n = { ...n, title: "[" + n.host + "] " + n.title };
@@ -403,8 +493,11 @@ export default class Inbox extends View {
   }
 
   open() {
-    const v = this.viewport;
-    const viewportHeight = v?.height || 0;
+    const cur = shared(KEY_BOTTOM_POPUP);
+    if (cur?.overlayId) closeOverlay(cur.overlayId);
+    const v = this.viewport ?? globalThis.window?.viewport_size?.();
+    const viewportHeight = v?.height ?? 800;
+    const suppressed = this.loadSuppressed();
     const state = {
       ready: this.ready,
       loading: this.loading,
@@ -417,16 +510,17 @@ export default class Inbox extends View {
       options: this.options || {},
       panel: "inbox",
       project: "all",
-      viewportHeight,
+      viewportHeight: v?.height || 0,
       avatarFiles: Object.fromEntries(this.avatarFiles || new Map()),
     };
-    const height = overlayHeight(state);
-    const zoom = settings().zoom ?? 1;
-    const b = this.anchor ?? (v && { x: v.width - 180, y: v.height - 24, width: 52, height: 20 });
-    const at = b
-      ? { x: Math.max(8, b.x + b.width - POPUP_SIZE.width * zoom), y: Math.max(8, b.y - height * zoom - 6) }
-      : "pointer";
-    openOverlay({
+    const height = popupHeight({ ...state, suppressed });
+    const zoom = settings()?.zoom ?? 1;
+    const b = this.anchor;
+    const at = {
+      x: 8,
+      y: Math.max(8, (b?.y ?? Math.max(8, viewportHeight - 28)) - height * zoom - 6),
+    };
+    const id = openOverlay({
       mod: "multica-inbox",
       kind: "popup",
       at,
@@ -434,6 +528,17 @@ export default class Inbox extends View {
       height,
       props: { view: "popup", height, ...state },
     });
+    setShared(KEY_BOTTOM_POPUP, { active: "inbox", last: "inbox", overlayId: id ?? null });
+  }
+
+  toggleDialog() {
+    const cur = shared(KEY_BOTTOM_POPUP);
+    if (cur?.active === "inbox" && cur?.overlayId) {
+      closeOverlay(cur.overlayId);
+      setShared(KEY_BOTTOM_POPUP, { ...cur, active: null, overlayId: null });
+      return;
+    }
+    this.open();
   }
 
   render(cx) {
@@ -441,40 +546,43 @@ export default class Inbox extends View {
     if (this.popup) return this.renderPopup(t, cx);
     this.viewport = globalThis.window?.viewport_size?.();
     const hasData = this.ready || this.remotes.length > 0;
-    const count = this.remotes.reduce((sum, g) => sum + unreadCount(g.rows), this.ready ? unreadCount(this.rows) : 0);
+    const rawEntries = mergedEntries(this.ready, this.rows, this.remotes, this.syncedAt);
+    const { visible } = applySuppression(rawEntries, this.loadSuppressed());
+    const count = unreadCount(visible);
     const countLabel = count > 99 ? "99+" : String(count);
     const syncAt = this.ready ? (this.syncedAt || this.remotes[0]?.at || 0) : (this.remotes[0]?.at || 0);
     const age = syncedAgo(syncAt, Date.now());
     const tip = hasData
       ? `Multica Inbox · ${count} unread${age ? ` · synced ${age}` : ""}`
       : "Multica Inbox";
+    const fg = !hasData ? t.dim : (count > 0 ? t.foreground : t.muted);
 
     return h_flex().size_full().items_center().justify_center().bg(t.chrome).border_t(1).border_color(t.border)
       .child(h_flex().id("inbox").h(20).px(7).gap(5).items_center().rounded(5)
-        .text_size(11.8).text_color(!hasData ? t.dim : (count > 0 ? t.foreground : t.muted))
+        .text_size(11.5).text_color(fg)
         .cursor_pointer().hover(s => s.bg(t.hover))
         .tooltip(tip)
-        .on_mouse_move(e => { this.anchor = e.bounds; })
-        .on_mouse_down("left", e => { this.anchor = e.bounds ?? this.anchor; })
-        .on_click(() => this.open())
-        .child(icon(13).text_color(!hasData ? t.dim : (count > 0 ? t.foreground : t.muted)))
+        .on_mouse_move(e => { this.anchor = e.bounds; if (e.bounds?.width) this.width = e.bounds.width; })
+        .on_mouse_down("left", e => { this.anchor = e.bounds ?? this.anchor; if (e.bounds?.width) this.width = e.bounds.width; })
+        .on_click(() => this.toggleDialog())
+        .child(icon(13).text_color(fg))
         .when(hasData && count > 0, el => el.child(div().size(5).rounded(3).bg(t.accent).flex_none()))
-        .when(hasData, el => el.child(countLabel)));
+        .when(hasData, el => el.child(div().flex_none().when(count > 0, d => d.font_medium()).child(countLabel))));
   }
 
   iconButton(id, svgPath, label, onClick, t) {
-    return div().id(id).size(24).rounded(5).flex().items_center().justify_center()
+    return div().id(id).size(22).rounded(5).flex().items_center().justify_center()
       .cursor_pointer().hover(s => s.bg(t.hover)).tooltip(label)
       .on_click((_e, cx) => { cx.stop_propagation(); onClick(cx); })
-      .child(svg(svgPath).size(13.5).text_color(t.muted));
+      .child(svg(svgPath).size(13).text_color(t.muted));
   }
 
-  // No inner border/radius/shadow here: Herdr's popup overlay shell already renders them.
+  // No inner border/radius/shadow here: Herdr's overlay shell already renders them.
   shell(t, height) {
     return v_flex().id("multica-inbox-popup").w_full().h(height)
       .p(POPUP_SIZE.pad).gap(POPUP_SIZE.gap)
       .bg(t.popover)
-      .text_color(t.foreground).text_size(12.2).overflow_hidden();
+      .text_color(t.foreground).text_size(12).overflow_hidden();
   }
 
   renderProjectTabs(tabs, activeKey, t) {
@@ -482,10 +590,10 @@ export default class Inbox extends View {
       .children(tabs.map(tab => {
         const active = tab.key === activeKey;
         const label = tab.unread > 0 ? `${tab.label} (${tab.unread})` : tab.label;
-        return h_flex().id(`project-tab-${tab.key}`).h(22).px(8).gap(4).flex_none().items_center().rounded(11)
+        return h_flex().id(`project-tab-${tab.key}`).h(20).px(7).gap(4).flex_none().items_center().rounded(10)
           .cursor_pointer()
           .bg(active ? (t.selected ?? t.raised) : t.popover)
-          .text_size(11).text_color(active ? t.foreground : t.muted)
+          .text_size(10.5).text_color(active ? t.foreground : t.muted)
           .when(active, el => el.font_medium())
           .hover(s => s.bg(t.hover).text_color(t.foreground))
           .on_click((_e, cx) => {
@@ -495,20 +603,17 @@ export default class Inbox extends View {
             this.scroll?.scroll_to_item?.(0);
             cx.notify();
           })
-          .child(div().truncate().max_w(130).child(label));
+          .child(div().truncate().max_w(110).child(label));
       }));
   }
 
   renderPopup(t, cx) {
-    const height = props()?.height ?? overlayHeight({
-      ready: this.ready, loading: this.loading, error: this.error,
-      rows: this.rows, remotes: this.remotes, panel: this.panel, project: this.selectedProject,
-      viewportHeight: this.viewportHeight,
-    });
-    if (this.panel === "info") return this.renderInfo(t, height);
+    if (this.panel === "info") return this.renderInfo(t);
 
     const nowMs = Date.now();
-    const entries = mergedEntries(this.ready, this.rows, this.remotes, this.syncedAt);
+    const rawEntries = mergedEntries(this.ready, this.rows, this.remotes, this.syncedAt);
+    const suppressed = this.loadSuppressed();
+    const { visible: entries, suppressedCount } = applySuppression(rawEntries, suppressed);
     const tabs = projectTabs(entries);
     const activeTab = tabs.find(tab => tab.key === this.selectedProject) || tabs[0];
     const activeKey = activeTab?.key || "all";
@@ -538,7 +643,7 @@ export default class Inbox extends View {
       listChildren.push(this.renderEmpty(nowMs, inboxUrl, activeKey === "all" ? "" : activeTab.label, t));
     } else if (!plan.groups.length) {
       listChildren.push(v_flex().h(POPUP_SIZE.state).flex_none().justify_center()
-        .child(div().text_size(12).text_color(t.dim).child("No notifications.")));
+        .child(div().text_size(11.5).text_color(t.dim).child("No notifications.")));
     } else {
       for (const g of page.primaryVisible) {
         listChildren.push(this.renderGroup(g, nowMs, activeKey === "all", t, cx));
@@ -547,7 +652,7 @@ export default class Inbox extends View {
         const expanded = Boolean(this.collapsedExpanded);
         const arrow = expanded ? "▾" : "▸";
         listChildren.push(
-          h_flex().id(`collapse-${plan.collapseKind}-${activeKey}`).h(POPUP_SIZE.collapseBar).flex_none().px(8).gap(6).items_center().rounded(5)
+          h_flex().id(`collapse-${plan.collapseKind}-${activeKey}`).h(POPUP_SIZE.collapseBar).flex_none().px(6).gap(5).items_center().rounded(5)
             .cursor_pointer().hover(s => s.bg(t.hover))
             .on_click((_e, cx) => {
               this.collapsedExpanded = !this.collapsedExpanded;
@@ -556,8 +661,8 @@ export default class Inbox extends View {
               }
               cx.notify();
             })
-            .child(div().text_size(11).text_color(t.dim).child(arrow))
-            .child(div().text_size(11.5).text_color(t.muted).child(`${plan.collapseLabel} (${plan.collapsed.length})`))
+            .child(div().text_size(10.5).text_color(t.dim).child(arrow))
+            .child(div().text_size(11).text_color(t.muted).child(`${plan.collapseLabel} (${plan.collapsed.length})`))
             .child(div().flex_1())
         );
         if (expanded) {
@@ -568,13 +673,13 @@ export default class Inbox extends View {
       }
       if (page.remaining > 0) {
         listChildren.push(
-          h_flex().id(`load-more-${activeKey}`).h(POPUP_SIZE.more).flex_none().px(8).rounded(5).items_center().justify_center()
+          h_flex().id(`load-more-${activeKey}`).h(POPUP_SIZE.more).flex_none().px(6).rounded(5).items_center().justify_center()
             .cursor_pointer().hover(s => s.bg(t.hover))
             .on_click((_e, cx) => {
               this.visibleLimit = (this.visibleLimit ?? INITIAL_VISIBLE) + LOAD_STEP;
               cx.notify();
             })
-            .child(div().text_size(11).text_color(t.muted).child(`Load more (${page.remaining} remaining)`))
+            .child(div().text_size(10.5).text_color(t.muted).child(`Load more (${page.remaining} remaining)`))
         );
       }
     }
@@ -606,17 +711,27 @@ export default class Inbox extends View {
       )
       .child(Scrollbar.vertical("messages").absolute().inset_0());
 
+    const height = props()?.height ?? popupHeight({
+      ready: this.ready,
+      rows: this.ready ? this.rows : [],
+      remotes: this.remotes,
+      suppressed,
+      panel: "inbox",
+      project: activeKey,
+      viewportHeight: this.viewportHeight,
+    });
+
     return this.shell(t, height)
-      .child(h_flex().h(POPUP_SIZE.head).flex_none().gap(7).items_center()
+      .child(h_flex().h(POPUP_SIZE.head).flex_none().gap(6).items_center()
         .child(icon(13).text_color(t.muted))
-        .child(div().font_semibold().child("Multica Inbox"))
+        .child(div().text_size(13).font_semibold().child("Multica Inbox"))
         .when(activeCount > 0, el => el.child(div().flex_none().px(5).py(1).rounded(4).bg(t.raised)
           .text_size(10.5).text_color(t.foreground).child(String(activeCount))))
         .child(div().flex_1())
-        .when(Boolean(syncText), el => el.child(div().text_size(11).text_color(t.dim).whitespace_nowrap().child(syncText))))
+        .when(Boolean(syncText), el => el.child(div().text_size(10.5).text_color(t.dim).whitespace_nowrap().child(syncText))))
       .when(showTabs, el => el.child(this.renderProjectTabs(tabs, activeKey, t)))
       .child(body)
-      .child(this.renderFooter(inboxUrl, activeKey === "all" ? "" : activeTab.label, t));
+      .child(this.renderFooter(inboxUrl, activeKey === "all" ? "" : activeTab.label, suppressedCount, t));
   }
 
   renderEmpty(nowMs, inboxUrl, projectName, t) {
@@ -629,11 +744,11 @@ export default class Inbox extends View {
       .child(h_flex().gap(6).items_center()
         .child(div().font_medium().text_color(t.foreground).child(heading))
         .child(div().flex_1())
-        .when(Boolean(inboxUrl), el => el.child(div().id("empty-open-multica").text_size(11).text_color(t.accent)
+        .when(Boolean(inboxUrl), el => el.child(div().id("empty-open-multica").text_size(10.5).text_color(t.accent)
           .cursor_pointer().hover(s => s.opacity(0.8))
           .on_click((_e, cx) => cx.open_url(inboxUrl))
           .child("Open Multica →"))))
-      .child(div().text_size(11).text_color(t.dim).truncate()
+      .child(div().text_size(10.5).text_color(t.dim).truncate()
         .child([checked ? `Checked ${checked}` : "", remoteSummary].filter(Boolean).join(" · ")));
   }
 
@@ -664,7 +779,7 @@ export default class Inbox extends View {
     if (!expanded) return primaryRow;
     return v_flex().flex_none().gap(2)
       .child(primaryRow)
-      .child(v_flex().flex_none().pl(10).ml(12).border_l(1).border_color(t.border).gap(2)
+      .child(v_flex().flex_none().pl(8).ml(12).border_l(1).border_color(t.border).gap(2)
         .children(group.extras.map(extra => this.renderRow(extra, nowMs, showProject, t, cx, null))));
   }
 
@@ -674,40 +789,45 @@ export default class Inbox extends View {
     const busy = this.pendingKeys?.has(pKey) ?? false;
     const when = relativeTime(n.time, nowMs);
     const dotColor = statusColor(n.status, t);
+    const statusText = statusLabel(n.status);
     const isRead = Boolean(n.read);
     const titleText = n.subject || n.title || "Multica";
-    const summaryText = n.body || [n.kind, n.actor].filter(Boolean).join(" · ") || (showProject ? n.project : "");
+    const metaText = [n.actor, n.kind].filter(Boolean).join(" · ");
+    const bodyText = n.body || "";
     const tip = [
       n.title,
-      [n.project, n.host ? `from ${n.host}` : "", statusLabel(n.status), n.kind, n.actor].filter(Boolean).join(" · "),
+      [n.project, n.host ? `from ${n.host}` : "Local", statusText, n.kind, n.actor].filter(Boolean).join(" · "),
       n.body,
     ].filter(Boolean).join("\n");
 
-    const quietAction = (id, label, tipText, fn) => div().id(id).h(19).px(5)
-      .flex_none().flex().items_center().justify_center().rounded(4).text_size(10.5).whitespace_nowrap()
+    const quietAction = (id, label, tipText, fn) => div().id(id).h(18).px(5)
+      .flex_none().flex().items_center().justify_center().rounded(4).bg(t.raised).text_size(10).whitespace_nowrap()
       .text_color(busy ? t.dim : t.muted)
       .tooltip(busy ? "Updating…" : tipText)
       .when(busy, el => el.opacity(0.5))
       .when(!busy, el => el.cursor_pointer()
-        .hover(s => s.bg(t.raised).text_color(t.foreground))
+        .hover(s => s.bg(t.selected ?? t.hover).text_color(t.foreground))
         .on_click((_e, cx) => { cx.stop_propagation(); fn(cx); }))
       .child(busy ? "…" : label);
 
-    return h_flex().id(key).h(POPUP_SIZE.row).flex_none().px(6).gap(10).items_center().rounded(6)
-      .when(Boolean(n.url), el => el.cursor_pointer().on_click((_e, cx) => cx.open_url(n.url)))
+    return h_flex().id(key).flex_none().px(6).py(6).gap(8).items_start().rounded(6)
+      .when(Boolean(n.url), el => el.cursor_pointer().on_click((_e, cx) => {
+        this.suppressNotification(n, cx);
+        cx.open_url(n.url);
+      }))
       .hover(s => s.bg(t.hover))
       .tooltip(tip)
       .child(this.renderAvatar(n, isRead, t, cx))
       .child(v_flex().flex_1().min_w(0).gap(2)
-        .child(h_flex().gap(6).items_center()
-          .when(!isRead, el => el.child(div().size(6).rounded(3).bg(t.accent).flex_none()))
-          .child(div().flex_1().min_w(0).truncate().text_size(13)
+        .child(h_flex().gap(5).items_center()
+          .when(!isRead, el => el.child(div().size(5).rounded(3).bg(t.accent).flex_none()))
+          .child(div().flex_1().min_w(0).truncate().text_size(12)
             .when(!isRead, el => el.font_medium().text_color(t.foreground))
             .when(isRead, el => el.text_color(t.muted))
             .child(titleText))
           .when(Boolean(groupInfo && groupInfo.extraCount > 0), el => el.child(
-            div().id("group-toggle-" + key).h(18).px(5).flex_none().flex().items_center().justify_center()
-              .rounded(4).bg(t.raised).text_size(10).text_color(t.muted).cursor_pointer()
+            div().id("group-toggle-" + key).h(17).px(4).flex_none().flex().items_center().justify_center()
+              .rounded(4).bg(t.raised).text_size(9.5).text_color(t.muted).cursor_pointer()
               .hover(s => s.bg(t.selected ?? t.hover).text_color(t.foreground))
               .tooltip(groupInfo.expanded ? "Collapse issue updates" : `Show ${groupInfo.extraCount} more for this issue`)
               .on_click((_e, cx) => {
@@ -717,29 +837,44 @@ export default class Inbox extends View {
                 else this.expandedIssues.add(groupInfo.key);
                 cx.notify();
               })
-              .child(groupInfo.expanded ? `▾ +${groupInfo.extraCount}` : `+${groupInfo.extraCount}`)
+              .child(groupInfo.expanded ? `▾+${groupInfo.extraCount}` : `+${groupInfo.extraCount}`)
           ))
-          .when(Boolean(n.host), el => el.child(div().flex_none().px(4).rounded(3).bg(t.raised)
-            .text_size(9.5).text_color(t.dim).child(n.host))))
-        .child(h_flex().gap(6).items_center()
-          .child(div().flex_1().min_w(0).truncate().text_size(12).text_color(isRead ? t.dim : t.muted).child(summaryText || ""))
-          .when(!n.host, el => el.child(h_flex().gap(2).items_center().flex_none()
+          .when(Boolean(dotColor), el => el.child(div().size(6).rounded(3).bg(dotColor).flex_none().tooltip(statusText)))
+          .when(Boolean(when), el => el.child(div().flex_none().text_size(10).text_color(t.dim).whitespace_nowrap().child(when))))
+        .child(h_flex().gap(4).items_center()
+          .when(showProject && Boolean(n.project), el => el.child(div().flex_none().max_w(78).truncate().px(4).py(0.5).rounded(3).bg(t.raised)
+            .text_size(9.5).text_color(t.muted).child(n.project)))
+          .when(Boolean(n.host), el => el.child(div().flex_none().max_w(56).truncate().px(4).py(0.5).rounded(3).bg(t.raised)
+            .text_size(9.5).text_color(t.dim).child(n.host)))
+          .child(div().flex_1().min_w(0).truncate().text_size(10.5).text_color(t.dim).child(metaText || n.issue || ""))
+          .when(!n.host, el => el.child(h_flex().gap(3).items_center().flex_none()
             .when(!isRead, el => el.child(quietAction("read-" + key, "Read", "Mark issue read", cx => this.change(n, "read", cx))))
-            .child(quietAction("archive-" + key, "Archive", "Archive issue notifications", cx => this.change(n, "archive", cx)))))
-          .when(Boolean(dotColor), el => el.child(div().size(7).rounded(4).bg(dotColor).flex_none().tooltip(statusLabel(n.status))))
-          .when(Boolean(when), el => el.child(div().flex_none().text_size(10.5).text_color(t.dim).child(when)))));
+            .child(quietAction("archive-" + key, "Archive", "Archive issue notifications", cx => this.change(n, "archive", cx))))))
+        .when(Boolean(bodyText), el => el.child(div().truncate().text_size(11).text_color(isRead ? t.dim : t.muted).child(bodyText))));
   }
 
-  renderFooter(inboxUrl, projectName, t) {
+  renderFooter(inboxUrl, projectName, suppressedCount, t) {
     const openLabel = projectName ? `Open ${projectName}` : "Open Multica";
-    return h_flex().h(POPUP_SIZE.foot - 8).pt(8).border_t(1).border_color(t.border).flex_none().gap(2).items_center()
-      .child(div().flex_1().min_w(0).truncate().text_size(10.5).text_color(t.dim).child(channelSummary(this.options || {})))
+    return h_flex().h(POPUP_SIZE.foot - 6).pt(6).border_t(1).border_color(t.border).flex_none().gap(4).items_center()
+      .child(div().flex_1().min_w(0).truncate().text_size(10).text_color(t.dim).child(channelSummary(this.options || {})))
+      .when(suppressedCount > 0, el => el.child(
+        div().id("inbox-restore-hidden").h(18).px(5).flex_none().flex().items_center().rounded(4).bg(t.raised)
+          .text_size(10).text_color(t.muted).cursor_pointer()
+          .hover(s => s.bg(t.hover).text_color(t.foreground))
+          .tooltip("Temporarily hidden after clicking. Click to restore.")
+          .on_click((_e, cx) => { cx.stop_propagation(); this.clearSuppressed(cx); })
+          .child(`${suppressedCount} hidden`)
+      ))
       .when(Boolean(inboxUrl), el => el.child(this.iconButton("inbox-open-web", "mods/live-ports/external.svg", openLabel, (cx) => cx.open_url(inboxUrl), t)))
       .child(this.iconButton("inbox-refresh", "mods/usage-limits/icons/refresh.svg", "Refresh now", () => run("multica-inbox.refresh", {}), t))
       .child(this.iconButton("inbox-info", "mods/usage-limits/icons/gear.svg", "Status & settings", (cx) => { this.panel = "info"; cx.notify(); }, t));
   }
 
-  renderInfo(t, height) {
+  renderInfo(t) {
+    const height = props()?.height ?? popupHeight({
+      panel: "info",
+      viewportHeight: this.viewportHeight,
+    });
     const opts = this.options || {};
     const rows = [
       ["Herdr Toast", opts.toast !== false ? "On" : "Off"],
@@ -751,7 +886,8 @@ export default class Inbox extends View {
     return this.shell(t, height)
       .child(h_flex().h(POPUP_SIZE.head).flex_none().gap(6).items_center()
         .child(this.iconButton("inbox-back", "mods/usage-limits/icons/back.svg", "Back to inbox", (cx) => { this.panel = "inbox"; cx.notify(); }, t))
-        .child(div().font_semibold().child("Channels & sync")))
+        .child(div().text_size(13).font_semibold().child("Channels & sync"))
+        .child(div().flex_1()))
       .child(div().flex_1().min_h(0).relative()
         .child(
           v_flex().id("inbox-info-list").absolute().inset_0()
@@ -759,11 +895,11 @@ export default class Inbox extends View {
             .when(this.infoScroll, el => el.track_scroll(this.infoScroll))
             .gap(4)
             .children(rows.map(([label, val]) => h_flex().h(POPUP_SIZE.infoRow).flex_none().gap(8).items_center()
-              .child(div().flex_1().min_w(0).truncate().text_size(12).text_color(t.muted).child(label))
-              .child(div().flex_none().text_size(11.5).text_color(val === "On" ? t.foreground : t.dim).child(val))))
+              .child(div().flex_1().min_w(0).truncate().text_size(11.5).text_color(t.muted).child(label))
+              .child(div().flex_none().text_size(11).text_color(val === "On" ? t.foreground : t.dim).child(val))))
         )
         .child(Scrollbar.vertical("inbox-info-list").absolute().inset_0()))
-      .child(div().flex_none().pt(8).border_t(1).border_color(t.border).text_size(10.5).text_color(t.dim)
+      .child(div().flex_none().pt(6).border_t(1).border_color(t.border).text_size(10).text_color(t.dim)
         .child("Configure in Mod Settings → Multica Inbox."));
   }
 }

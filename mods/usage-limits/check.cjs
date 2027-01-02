@@ -9,7 +9,7 @@ const { pathToFileURL } = require("node:url");
   const { barModel, cardModel } = await import(pathToFileURL(path.join(__dirname, "lib/view.js")).href);
   const { effectivePrefs, toggleMachine, toggleProvider, toggleShowBars, toggleShowSpend, toggleWindow } = await import(pathToFileURL(path.join(__dirname, "lib/prefs.js")).href);
   const { buildSnapshot, machineBarModels, machineCardModels, parseSnapshot } = await import(pathToFileURL(path.join(__dirname, "lib/sync.js")).href);
-  const { compactBarWidth } = await import(pathToFileURL(path.join(__dirname, "lib/view.js")).href);
+  const { compactBarWidth, dualBarGroups, dualBarModel, machineDualBarGroups } = await import(pathToFileURL(path.join(__dirname, "lib/view.js")).href);
   const {
     coerceSpend, formatCost, isSpendCurrent, localDate, modelLabel, parseSpend, spendBarText, spendBarWidth, spendCard,
   } = await import(pathToFileURL(path.join(__dirname, "lib/spend.js")).href);
@@ -413,6 +413,476 @@ const { pathToFileURL } = require("node:url");
   const without = compactBarWidth({ machines: spendBar.machines.map((m) => ({ ...m, spend: null })) }, 0, true);
   assert.equal(wider - without, spendBarWidth(spendBar.machines[0].spend));
   assert.ok(spendBarWidth(spend) > spendBarWidth({ ...spend, costUsd: 1, unpricedCalls: 0 }));
+
+  // 7b. dualBarModel: picks highest 5h and 7d across visible machines/providers, skips expired, handles empty state.
+  const claudeLive = {
+    status: "ok",
+    observedAt: now,
+    source: "claude CLI",
+    plan: "max",
+    windows: [
+      makeWindow({ id: "session", short: "5h", long: "5-hour", percent: 43, resetsAt: now + 3 * 3600, durationSec: 5 * 3600 }),
+      makeWindow({ id: "weekly_all", short: "wk", long: "Weekly", percent: 32, resetsAt: now + 5 * 86400, durationSec: 7 * 86400 }),
+    ],
+  };
+  const eloLive = {
+    status: "ok",
+    observedAt: now,
+    source: "codex",
+    plan: "pro",
+    windows: [
+      makeWindow({ id: "codex:primary", short: "5h", long: "5-hour", percent: 81, resetsAt: now + 2 * 3600, durationSec: 5 * 3600 }),
+      makeWindow({ id: "codex:secondary", short: "wk", long: "Weekly", percent: 95, resetsAt: now - 60, durationSec: 7 * 86400 }), // expired, must be skipped
+    ],
+  };
+  const eloDualSnap = buildSnapshot({ codex: { installed: true, report: eloLive, lastGood: eloLive } }, prefsOn, [claudeStub, codexStub, agyMod.default]);
+  const dualMultiBar = machineBarModels(
+    { claude: { installed: true, report: claudeLive, lastGood: claudeLive }, agy: { installed: true, report, lastGood: report } },
+    { elo: eloDualSnap },
+    prefsOn,
+    now,
+    [claudeStub, codexStub, agyMod.default],
+  );
+  const dual = dualBarModel(dualMultiBar, now);
+  assert.equal(dual.empty, false);
+  assert.equal(dual.fiveHour.percent, 81, "picks highest 5h across Local and elo");
+  assert.equal(dual.fiveHour.fill, 0.81);
+  assert.equal(dual.fiveHour.level, "warn");
+  assert.equal(dual.fiveHour.source, "elo · Codex");
+  assert.equal(dual.sevenDay.percent, 52, "skips expired 95% on elo and picks highest live 7d");
+  assert.equal(dual.sevenDay.fill, 0.52);
+  assert.equal(dual.sevenDay.source, "Local · Antigravity");
+  assert.match(dual.tooltip, /5h 81%.*\(elo · Codex\)/);
+  assert.match(dual.tooltip, /7d 52%.*\(Local · Antigravity\)/);
+
+  // Respects hidden remote machine: hiding elo falls back to Local Claude 5h (43%).
+  const dualLocalOnly = dualBarModel(
+    machineBarModels(
+      { claude: { installed: true, report: claudeLive, lastGood: claudeLive } },
+      { elo: eloDualSnap },
+      toggleMachine(prefsOn, "elo"),
+      now,
+      [claudeStub, codexStub],
+    ),
+    now,
+  );
+  assert.equal(dualLocalOnly.fiveHour.percent, 43);
+  assert.equal(dualLocalOnly.fiveHour.source, "Local · Claude");
+  assert.equal(dualLocalOnly.sevenDay.percent, 32);
+  assert.equal(dualLocalOnly.sevenDay.source, "Local · Claude");
+
+  // Expired-only and empty states.
+  const expiredOnlyReport = {
+    status: "ok",
+    observedAt: now,
+    source: "claude CLI",
+    plan: null,
+    windows: [
+      makeWindow({ id: "session", short: "5h", long: "5-hour", percent: 90, resetsAt: now - 10, durationSec: 5 * 3600 }),
+      makeWindow({ id: "weekly_all", short: "wk", long: "Weekly", percent: 88, resetsAt: now - 10, durationSec: 7 * 86400 }),
+    ],
+  };
+  const dualExpired = dualBarModel(
+    machineBarModels({ claude: { installed: true, report: expiredOnlyReport, lastGood: expiredOnlyReport } }, {}, prefsOn, now, [claudeStub]),
+    now,
+  );
+  assert.equal(dualExpired.empty, true);
+  assert.equal(dualExpired.fiveHour.percent, null);
+  assert.equal(dualExpired.fiveHour.fill, 0);
+  assert.equal(dualExpired.fiveHour.level, "ok");
+  assert.equal(dualExpired.fiveHour.expired, true);
+  assert.equal(dualExpired.sevenDay.percent, null);
+  assert.equal(dualExpired.sevenDay.expired, true);
+  assert.equal(dualExpired.tooltip, "Usage · No data");
+
+  const dualEmpty = dualBarModel({ machines: [], empty: true }, now);
+  assert.equal(dualEmpty.empty, true);
+  assert.equal(dualEmpty.tooltip, "Usage · No data");
+
+  // 7c. dualBarGroups: splits by provider in PROVIDERS order, picks max 5h & 7d per provider across machines, skips expired.
+  const localCodexLive = {
+    status: "ok",
+    observedAt: now,
+    source: "codex",
+    plan: "pro",
+    windows: [
+      makeWindow({ id: "codex:primary", short: "5h", long: "5-hour", percent: 30, resetsAt: now + 3 * 3600, durationSec: 5 * 3600 }),
+      makeWindow({ id: "codex:secondary", short: "wk", long: "Weekly", percent: 35, resetsAt: now + 5 * 86400, durationSec: 7 * 86400 }),
+    ],
+  };
+  const dualGroupsBar = machineBarModels(
+    {
+      claude: { installed: true, report: claudeLive, lastGood: claudeLive },
+      codex: { installed: true, report: localCodexLive, lastGood: localCodexLive },
+      agy: { installed: true, report, lastGood: report },
+    },
+    { elo: eloDualSnap },
+    prefsOn,
+    now,
+    [claudeStub, codexStub, agyMod.default],
+  );
+  const groups = dualBarGroups(dualGroupsBar, now);
+  assert.deepEqual(groups.map((g) => g.providerId), ["claude", "codex", "agy"], "preserves PROVIDERS order");
+  assert.equal(groups[0].name, "Claude");
+  assert.equal(groups[0].icon, "icons/claude.svg");
+  assert.equal(groups[0].fiveHour.percent, 43);
+  assert.equal(groups[0].sevenDay.percent, 32);
+  assert.match(groups[0].tooltip, /^Claude · 5h 43%.* · 7d 32%/);
+  // Codex merges Local (30% 5h, 35% 7d) + elo (81% 5h, expired 95% 7d) → 81% 5h and 35% 7d.
+  assert.equal(groups[1].name, "Codex");
+  assert.equal(groups[1].icon, "icons/codex.svg");
+  assert.equal(groups[1].dim, false);
+  assert.equal(groups[1].fiveHour.percent, 81, "picks higher 5h from elo for Codex");
+  assert.equal(groups[1].sevenDay.percent, 35, "skips expired elo 7d and keeps live Local 35% for Codex");
+  assert.match(groups[1].tooltip, /^Codex · 5h 81%.* · 7d 35%/);
+  assert.equal(groups[2].name, "Antigravity");
+  assert.equal(groups[2].icon, "icons/antigravity.svg");
+  assert.equal(groups[2].fiveHour.percent, 16);
+  assert.equal(groups[2].sevenDay.percent, 52);
+  assert.deepEqual(dualBarGroups({ machines: [], empty: true }, now), [], "empty bar returns []");
+
+  // 7d. machineDualBarGroups: keeps each visible machine separate (Local first, remotes next), no masking, concise tooltips.
+  const mRows = machineDualBarGroups(dualGroupsBar, now);
+  assert.deepEqual(mRows.map((m) => m.key), ["local", "elo"], "keeps Local and elo as separate rows");
+  assert.equal(mRows[0].label, "Local");
+  assert.equal(mRows[0].remote, false);
+  assert.deepEqual(mRows[0].groups.map((g) => g.providerId), ["claude", "codex", "agy"]);
+  assert.equal(mRows[0].groups[1].fiveHour.percent, 30, "Local Codex 5h stays 30%, not masked by elo 81%");
+  assert.equal(mRows[0].groups[1].tooltip, "Local · Codex · 5h 30% · 7d 35%");
+  assert.equal(mRows[0].tooltip, "Local · Claude 43%/32% · Codex 30%/35% · Antigravity 16%/52%");
+  assert.equal(mRows[1].label, "elo");
+  assert.equal(mRows[1].remote, true);
+  assert.deepEqual(mRows[1].groups.map((g) => g.providerId), ["codex"]);
+  assert.equal(mRows[1].groups[0].fiveHour.percent, 81);
+  assert.equal(mRows[1].groups[0].sevenDay.percent, null, "expired 7d on elo is skipped");
+  assert.equal(mRows[1].groups[0].tooltip, "elo · Codex · 5h 81% · 7d —");
+  assert.equal(mRows[1].tooltip, "elo · Codex 81%/—");
+  // Respects hiddenMachines
+  const mRowsHidden = machineDualBarGroups(
+    machineBarModels({ codex: { installed: true, report: localCodexLive, lastGood: localCodexLive } }, { elo: eloDualSnap }, toggleMachine(prefsOn, "elo"), now, [codexStub]),
+    now,
+  );
+  assert.deepEqual(mRowsHidden.map((m) => m.key), ["local"]);
+  assert.deepEqual(machineDualBarGroups({ machines: [], empty: true }, now), []);
+
+  // 8. Popup overlay via nextCommand("open"), height caps, Settings/Limits views, renderBar per-provider dual pills, and close() coordination.
+  const fs = require("node:fs");
+  const vm = require("node:vm");
+  const { panelOnEnter } = await import(pathToFileURL(path.join(__dirname, "lib/view.js")).href);
+  const { isMachineShown, isOnBar, isShown, toggleOnBar, toggleShowResetTime } = await import(pathToFileURL(path.join(__dirname, "lib/prefs.js")).href);
+  const { parseSession, sessionOnBar, sessionView } = await import(pathToFileURL(path.join(__dirname, "lib/session.js")).href);
+  const { visibleLocalSpend } = await import(pathToFileURL(path.join(__dirname, "lib/spend.js")).href);
+  const { nextState } = await import(pathToFileURL(path.join(__dirname, "lib/state.js")).href);
+  const { SNAPSHOT_FILE } = await import(pathToFileURL(path.join(__dirname, "lib/sync.js")).href);
+
+  const mainSrc = fs.readFileSync(path.join(__dirname, "main.js"), "utf8");
+  const mainBody = mainSrc.replace(/^import .*;$/gm, "").replace("export default class", "class") + "\n({ UsageLimits })";
+  const ulShared = new Map([["usage-limits.state", states]]);
+  const ulClosed = [], ulRunCalls = [];
+  let ulOverlaySeq = 0, ulLastOverlay = null, ulProps = {}, ulSidebarPx = 268, ulHoverCardUsed = 0, ulScrollbarIds = [], ulShellCalls = [], ulIds = [], ulClicks = new Map(), ulTooltips = new Map(), ulWidths = new Map();
+  let ulCmdQueue = [], ulCmdWaiters = [];
+  const ulPushCmd = (cmd) => (ulCmdWaiters.length ? ulCmdWaiters.shift()(cmd) : ulCmdQueue.push(cmd));
+  const ulNextCommand = () => (ulCmdQueue.length ? Promise.resolve(ulCmdQueue.shift()) : new Promise((r) => ulCmdWaiters.push(r)));
+  function ulEl(record) {
+    let currentId = null;
+    const node = new Proxy({}, {
+      get: (_, k) => (...args) => {
+        if (record) ulShellCalls.push(k);
+        if (k === "id" && typeof args[0] === "string") {
+          currentId = args[0];
+          ulIds.push(args[0]);
+        }
+        if (k === "w" && currentId && typeof args[0] === "number" && !ulWidths.has(currentId)) ulWidths.set(currentId, args[0]);
+        if (k === "on_click" && currentId && typeof args[0] === "function") ulClicks.set(currentId, args[0]);
+        if (k === "tooltip" && currentId && typeof args[0] === "string") ulTooltips.set(currentId, args[0]);
+        if (k === "when" && args[0]) args[1](node);
+        return node;
+      },
+    });
+    return node;
+  }
+  const ulEnv = {
+    View: class {},
+    div: () => ulEl(false),
+    image: () => ulEl(false),
+    svg: () => ulEl(false),
+    h_flex: () => ulEl(false),
+    v_flex: () => ulEl(true),
+    HoverCard: { new: () => { ulHoverCardUsed++; return ulEl(false); } },
+    ScrollHandle: { new: () => ({ released: false, release() { this.released = true; } }) },
+    Scrollbar: { vertical: (id) => { ulScrollbarIds.push(id); return ulEl(false); } },
+    exec: async () => ({ code: 1, stdout: "" }),
+    focused: () => ({ terminal: null }),
+    machines: () => [{ name: "elo", layout: "ok" }, { name: "vps", layout: "ok" }],
+    theme: () => ({}),
+    props: () => ulProps,
+    layout: () => ({ id: "root", children: [{ id: "sidebar", size: { px: ulSidebarPx } }] }),
+    run: (name, args) => ulRunCalls.push([name, args]),
+    shared: (k) => ulShared.get(k),
+    setShared: (k, v) => ulShared.set(k, v),
+    appHome: () => "/app",
+    readTextFile: async () => null,
+    writeTextFile: async () => {},
+    checking: () => false,
+    openOverlay: (spec) => {
+      const id = `ov-usage-${++ulOverlaySeq}`;
+      ulLastOverlay = spec;
+      ulProps = { ...spec.props, overlay: id };
+      return id;
+    },
+    closeOverlay: (id) => ulClosed.push(id),
+    nextCommand: ulNextCommand,
+    window: () => ({ viewport_size: () => ({ width: 1280, height: 800 }) }),
+    settings: () => ({ zoom: 1 }),
+    PROVIDERS,
+    compactBarWidth,
+    dualBarGroups,
+    dualBarModel,
+    machineDualBarGroups,
+    panelOnEnter,
+    effectivePrefs,
+    isMachineShown,
+    isOnBar,
+    isShown,
+    toggleMachine,
+    toggleOnBar,
+    toggleProvider,
+    toggleShowBars,
+    toggleShowResetTime,
+    toggleShowSpend,
+    toggleWindow,
+    parseSession,
+    sessionOnBar,
+    sessionView,
+    coerceSpend,
+    formatCost,
+    isSpendCurrent,
+    parseSpend,
+    spendBarText,
+    spendCard,
+    visibleLocalSpend,
+    nextState,
+    SNAPSHOT_FILE,
+    buildSnapshot,
+    machineBarModels,
+    machineCardModels,
+    parseSnapshot,
+    Date,
+    Math,
+    JSON,
+    Object,
+    Array,
+    Number,
+    String,
+    Boolean,
+  };
+  const { UsageLimits } = vm.runInNewContext(mainBody, ulEnv);
+  const ulCx = { spawn(fn) { fn(ulCx); }, timer: { every() {} }, notify() {} };
+  const ulBar = new UsageLimits();
+  ulProps = { align: "right" };
+  ulBar.init({}, ulCx);
+  ulBar.viewport = { width: 1280, height: 800 };
+
+  // renderBar renders horizontal single-row multi-machine bars without HoverCard, with dynamic layout.resize width and concise tooltips.
+  assert.ok(!mainSrc.includes("HoverCard"), "HoverCard must be completely removed from usage-limits/main.js");
+  const freshNow = Math.floor(Date.now() / 1000);
+  const liveCodex = {
+    status: "ok",
+    observedAt: freshNow,
+    source: "codex",
+    plan: "pro",
+    windows: [
+      makeWindow({ id: "codex:primary", short: "5h", long: "5-hour", percent: 63, resetsAt: freshNow + 3 * 3600, durationSec: 5 * 3600 }),
+      makeWindow({ id: "codex:secondary", short: "wk", long: "Weekly", percent: 35, resetsAt: freshNow + 5 * 86400, durationSec: 7 * 86400 }),
+    ],
+  };
+  const liveAgy = {
+    status: "ok",
+    observedAt: freshNow,
+    source: "agy",
+    plan: null,
+    windows: [
+      makeWindow({ id: "gemini-5h", short: "5h", long: "Gemini · 5-hour", percent: 16, resetsAt: freshNow + 4 * 3600, durationSec: 5 * 3600 }),
+      makeWindow({ id: "gemini-weekly", short: "wk", long: "Gemini · Weekly", percent: 52, resetsAt: freshNow + 6 * 86400, durationSec: 7 * 86400 }),
+    ],
+  };
+  const liveClaude = {
+    status: "ok",
+    observedAt: freshNow,
+    source: "claude CLI",
+    plan: "max",
+    windows: [
+      makeWindow({ id: "session", short: "5h", long: "5-hour", percent: 43, resetsAt: freshNow + 3 * 3600, durationSec: 5 * 3600 }),
+      makeWindow({ id: "weekly_all", short: "wk", long: "Weekly", percent: 32, resetsAt: freshNow + 5 * 86400, durationSec: 7 * 86400 }),
+    ],
+  };
+  const eloLiveFresh = {
+    status: "ok",
+    observedAt: freshNow,
+    source: "agy",
+    plan: null,
+    windows: [
+      makeWindow({ id: "gemini-5h", short: "5h", long: "Gemini · 5-hour", percent: 1, resetsAt: freshNow + 4 * 3600, durationSec: 5 * 3600 }),
+      makeWindow({ id: "gemini-weekly", short: "wk", long: "Gemini · Weekly", percent: 17, resetsAt: freshNow + 6 * 86400, durationSec: 7 * 86400 }),
+    ],
+  };
+  const eloFreshSnap = buildSnapshot({ agy: { installed: true, report: eloLiveFresh, lastGood: eloLiveFresh } }, prefsOn, [agyMod.default]);
+  ulShared.set("usage-limits.state", {
+    codex: { installed: true, report: liveCodex, lastGood: liveCodex },
+    agy: { installed: true, report: liveAgy, lastGood: liveAgy },
+  });
+  ulShared.set("usage-limits.remotes", { elo: eloFreshSnap });
+  const resetBarCapture = () => {
+    ulHoverCardUsed = 0;
+    ulIds = [];
+    ulClicks.clear();
+    ulTooltips.clear();
+    ulWidths.clear();
+  };
+  resetBarCapture();
+  ulRunCalls.length = 0;
+  ulProps = { align: "left" };
+  ulBar.anchor = { x: 118, y: 772, width: 280, height: 28 };
+  ulBar.renderBar(ulCx);
+  assert.equal(ulHoverCardUsed, 0, "renderBar must never create HoverCard");
+  assert.ok(ulIds.includes("ul-used"), "must render clickable ul-used container");
+  assert.ok(ulIds.includes("ul-machine-local") && ulIds.includes("ul-machine-elo"), "must render separate Local and elo sections");
+  assert.ok(ulIds.includes("ul-sep-elo"), "must render vertical divider between machines");
+  assert.ok(ulIds.includes("ul-provider-local-codex") && ulIds.includes("ul-provider-local-agy"));
+  assert.ok(ulIds.includes("ul-provider-elo-agy"));
+  assert.equal(ulWidths.get("ul-bar-local-codex-5h"), 30, "bottom bar uses 30px miniBars");
+  assert.equal(ulWidths.get("ul-bar-elo-agy-7d"), 30);
+  assert.equal(ulTooltips.get("ul-provider-elo-agy"), "elo · Antigravity · 5h 1% · 7d 17%");
+  assert.equal(ulTooltips.get("ul-machine-local"), "Local · Codex 63%/35% · Antigravity 16%/52%");
+  assert.equal(ulTooltips.get("ul-machine-elo"), "elo · Antigravity 1%/17%");
+  const twoMachineResize = ulRunCalls.at(-1);
+  assert.equal(twoMachineResize[0], "layout.resize");
+  assert.equal(twoMachineResize[1].id, "usage-limits");
+  assert.ok(twoMachineResize[1].px > 180 && twoMachineResize[1].px <= 520, `2-machine width out of range: ${twoMachineResize[1].px}`);
+
+  // Adding a 3rd provider on Local widens the bottom-bar block further (still clamped <= 520).
+  ulShared.set("usage-limits.state", {
+    claude: { installed: true, report: liveClaude, lastGood: liveClaude },
+    codex: { installed: true, report: liveCodex, lastGood: liveCodex },
+    agy: { installed: true, report: liveAgy, lastGood: liveAgy },
+  });
+  resetBarCapture();
+  ulBar.renderBar(ulCx);
+  const widerResize = ulRunCalls.at(-1);
+  assert.equal(widerResize[0], "layout.resize");
+  assert.ok(widerResize[1].px > twoMachineResize[1].px && widerResize[1].px <= 520, "more providers must widen usage-limits block within 520px cap");
+
+  // Empty state falls back to gauge + 'Usage' and 76px minimum width.
+  ulShared.set("usage-limits.state", {});
+  ulShared.set("usage-limits.remotes", {});
+  resetBarCapture();
+  ulBar.renderBar(ulCx);
+  assert.ok(ulIds.includes("ul-empty"));
+  assert.equal(ulTooltips.get("ul-used"), "Usage limits");
+  assert.equal(JSON.stringify(ulRunCalls.at(-1)), JSON.stringify(["layout.resize", { id: "usage-limits", px: 76 }]), "empty state must resize to 76px minimum");
+  ulShared.set("usage-limits.state", states);
+
+  // Clicking bottom-bar area opens left-aligned popup pinned to left edge (x = 8); clicking again closes it.
+  resetBarCapture();
+  ulProps = { align: "left" };
+  ulBar.anchor = { x: 120, y: 772, width: 220, height: 28 };
+  ulBar.renderBar(ulCx);
+  ulLastOverlay = null;
+  ulClicks.get("ul-used")();
+  assert.ok(ulLastOverlay, "clicking ul-used must open usage popup");
+  assert.equal(ulLastOverlay.at.x, 8, "left-aligned popup must pin to screen left edge (x = 8)");
+  assert.ok(ulLastOverlay.at.x >= 8 && ulLastOverlay.at.x + 360 <= 1280 - 8);
+  assert.ok(ulLastOverlay.at.y >= 8 && ulLastOverlay.at.y + ulLastOverlay.height <= 800 - 8);
+  const openedId = ulShared.get("orca.bottom-popup")?.overlayId;
+  assert.ok(openedId);
+  ulProps = { align: "left" };
+  ulClicks.get("ul-used")();
+  assert.equal(ulClosed.at(-1), openedId, "clicking ul-used while open must close the popup");
+  assert.equal(ulShared.get("orca.bottom-popup")?.active, null);
+
+  // Left-aligned popup always pins x = 8 regardless of anchor.x (0, 120, 240)
+  for (const ax of [0, 120, 240]) {
+    ulShared.delete("orca.bottom-popup");
+    ulProps = { align: "left" };
+    ulBar.anchor = { x: ax, y: 772, width: 220, height: 28 };
+    ulBar.open();
+    assert.equal(ulLastOverlay.at.x, 8, `expected at.x === 8 when align="left" and anchor.x = ${ax}`);
+    assert.equal(ulLastOverlay.at.y, Math.max(8, Math.min(772 - ulLastOverlay.height - 6, 800 - ulLastOverlay.height - 8)));
+  }
+
+  // Right-aligned popup keeps existing right-alignment logic
+  ulShared.delete("orca.bottom-popup");
+  ulProps = { align: "right" };
+  ulBar.anchor = { x: 900, y: 772, width: 200, height: 28 };
+  ulBar.open();
+  assert.equal(ulLastOverlay.at.x, 900 + 200 - 360, "right-aligned popup must preserve right-edge alignment");
+
+  // Receiving "open" via nextCommand closes previous overlay & opens Usage popup
+  ulProps = { align: "left" };
+  ulShared.set("orca.bottom-popup", { active: "inbox", last: "inbox", overlayId: "ov-inbox-prev" });
+  ulPushCmd("open");
+  await new Promise((r) => setImmediate(r));
+  assert.equal(ulClosed.at(-1), "ov-inbox-prev");
+  assert.ok(ulLastOverlay, "openOverlay must be called on 'open' command");
+  assert.equal(ulLastOverlay.mod, "usage-limits");
+  assert.equal(ulLastOverlay.kind, "popup");
+  assert.equal(ulLastOverlay.width, 360);
+  assert.equal(ulLastOverlay.props.view, "popup");
+  assert.equal(ulLastOverlay.props.panel, "limits");
+  assert.ok(ulLastOverlay.height >= 180 && ulLastOverlay.height <= 480);
+  assert.equal(JSON.stringify(ulShared.get("orca.bottom-popup")), JSON.stringify({ active: "usage", last: "usage", overlayId: ulShared.get("orca.bottom-popup").overlayId }));
+  assert.equal(ulShared.get("orca.bottom-popup").active, "usage");
+
+  // Height cap tests for Settings & Limits views on small and large viewports
+  const smallCap = ulBar.popupHeight("settings", 360);
+  assert.ok(smallCap <= 360 - 64 && smallCap >= 220, `unexpected small viewport settings height: ${smallCap}`);
+  const largeCap = ulBar.popupHeight("settings", 1200);
+  assert.ok(largeCap <= 480 && largeCap >= 220, `unexpected large viewport settings height: ${largeCap}`);
+  const limitsSmall = ulBar.popupHeight("limits", 320, machineCardModels(states, remoteMap, now, [agyMod.default], spend, prefsOn));
+  assert.ok(limitsSmall <= 320 - 64, `limits height exceeded small viewport cap: ${limitsSmall}`);
+
+  // Popup view renders Limits and Settings with scrollable container and no outer border/shadow
+  ulProps = { ...ulLastOverlay.props, overlay: "ov-usage-1" };
+  const ulPopup = new UsageLimits();
+  ulPopup.init({}, ulCx);
+  assert.equal(ulPopup.popup, true);
+  assert.ok(ulPopup.scroll, "popup view must create ScrollHandle");
+  ulScrollbarIds = [];
+  ulShellCalls = [];
+  ulIds = [];
+  ulClicks.clear();
+  ulTooltips.clear();
+  ulShared.set("cli-updater.summary", { cliUpdates: 2, outdatedAgents: 1, checkedAt: Date.now(), busy: false });
+  ulPopup.render(ulCx);
+  assert.ok(ulScrollbarIds.includes("ul-panel-scroll"), "limits popup must render vertical scrollbar");
+  assert.ok(!ulShellCalls.includes("shadow_lg"), "popup shell must not draw duplicate shadow_lg");
+  assert.ok(!ulShellCalls.includes("on_hover"), "popup shell must not attach hover-close handler");
+  assert.ok(ulIds.includes("ul-cli-updates"), "limits popup footer must include ul-cli-updates button");
+  assert.ok(ulIds.includes("ul-cli-updates-dot"), "ul-cli-updates must show indicator dot when updates/outdated agents exist");
+  assert.equal(ulTooltips.get("ul-cli-updates"), "CLI & Agent Updates · 2 CLI updates · 1 outdated agent");
+  ulRunCalls.length = 0;
+  ulClicks.get("ul-cli-updates")();
+  assert.equal(JSON.stringify(ulRunCalls.at(-1)), JSON.stringify(["mod.open", { name: "cli-updater" }]), "clicking ul-cli-updates must open cli-updater mod");
+
+  ulPopup.show("settings", ulCx);
+  ulScrollbarIds = [];
+  ulPopup.render(ulCx);
+  assert.ok(ulScrollbarIds.includes("ul-panel-scroll"), "settings popup must render vertical scrollbar");
+
+  // Stale close() must not clear a newer overlay state
+  ulShared.set("orca.bottom-popup", { active: "inbox", last: "inbox", overlayId: "ov-inbox-new" });
+  ulPopup.close();
+  assert.equal(JSON.stringify(ulShared.get("orca.bottom-popup")), JSON.stringify({ active: "inbox", last: "inbox", overlayId: "ov-inbox-new" }));
+
+  // Matching close() clears active & overlayId, preserves last, and releases ScrollHandle
+  ulProps = { view: "popup", panel: "limits", overlay: "ov-usage-2" };
+  const ulPopup2 = new UsageLimits();
+  ulPopup2.init({}, ulCx);
+  const sh = ulPopup2.scroll;
+  ulShared.set("orca.bottom-popup", { active: "usage", last: "usage", overlayId: "ov-usage-2" });
+  ulPopup2.close();
+  assert.equal(sh.released, true);
+  assert.equal(JSON.stringify(ulShared.get("orca.bottom-popup")), JSON.stringify({ active: null, last: "usage", overlayId: null }));
 
   console.log("usage-limits: ok");
 })();

@@ -200,9 +200,18 @@
             }
           },
           "size": {
-            "weight": 2
+            "px": 220
+          }
+        },
+        {
+          "id": "multica-inbox",
+          "type": "block",
+          "content": {
+            "mod": "multica-inbox"
           },
-          "min": 130
+          "size": {
+            "px": 58
+          }
         },
         {
           "id": "status-commands",
@@ -228,19 +237,6 @@
           }
         },
         {
-          "id": "status",
-          "type": "block",
-          "content": {
-            "mod": "my-status",
-            "props": {
-              "part": "machine"
-            }
-          },
-          "size": {
-            "px": 120
-          }
-        },
-        {
           "id": "live-ports",
           "type": "block",
           "content": {
@@ -249,12 +245,6 @@
           "size": {
             "px": 64
           }
-        },
-        {
-          "id": "multica-inbox",
-          "type": "block",
-          "content": { "mod": "multica-inbox" },
-          "size": { "px": 64 }
         }
       ],
       "size": {
@@ -280,6 +270,16 @@
       },
       "content": {
         "mod": "hibernate"
+      }
+    },
+    {
+      "id": "cli-updater",
+      "type": "block",
+      "size": {
+        "px": 0
+      },
+      "content": {
+        "mod": "cli-updater"
       }
     }
   ],

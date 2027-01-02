@@ -1,0 +1,15 @@
+{
+  "$schema": "./mod.schema.json",
+  "title": "CLI & Agent Updates",
+  "place": "none",
+  "overlay": {
+    "kind": "dialog",
+    "width": 0.82,
+    "height": 0.84
+  },
+  "settings": {
+    "checkIntervalHours": 6,
+    "claudeChannel": "stable",
+    "autoUpdate": false
+  }
+}

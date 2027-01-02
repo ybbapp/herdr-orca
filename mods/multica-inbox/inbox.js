@@ -1,26 +1,32 @@
 export const MAX_RECENT = 5;
-export const INITIAL_VISIBLE = 8;
+export const INITIAL_VISIBLE = 12;
 export const LOAD_STEP = 10;
+export const SUPPRESSION_TTL_MS = 24 * 3600 * 1000;
+export const DIALOG_SIZE = {
+  widthRatio: 0.92,
+  heightRatio: 0.9,
+  margin: 40,
+};
 export const AGENT_CACHE_TTL = 10 * 60 * 1000;
 export const ISSUE_CACHE_TTL = 60 * 1000;
 export const AVATAR_RETRY_COOLDOWN = 60 * 1000;
 export const ACTIVE_ISSUE_LIMIT = 10;
 
 export const POPUP_SIZE = {
-  width: 396,
-  pad: 14,
-  head: 28,
-  tabs: 28,
-  row: 54,
-  collapseBar: 26,
+  width: 360,
+  pad: 12,
+  head: 24,
+  tabs: 26,
+  row: 58,
+  collapseBar: 24,
   more: 24,
   state: 56,
   errorBanner: 44,
-  foot: 34,
-  gap: 10,
+  foot: 30,
+  gap: 8,
   infoRow: 20,
-  infoBody: 120,
-  maxBody: 340,
+  infoBody: 124,
+  maxBody: 386,
   minHeight: 112,
 };
 
@@ -497,13 +503,49 @@ export function formatError(err) {
   return line.length > 140 ? line.slice(0, 137) + "…" : line;
 }
 
-export function popupHeight({ ready = false, rows = [], remotes = [], panel = "inbox", project = "all", viewportHeight = 0 } = {}) {
+export function suppressionKey(n) {
+  return JSON.stringify([n?.host || "local", n?.workspace || "", n?.id || ""]);
+}
+
+export function pruneSuppressed(suppressedMap, rawEntries = [], nowMs = Date.now(), ttlMs = SUPPRESSION_TTL_MS) {
+  if (!suppressedMap || typeof suppressedMap !== "object") return {};
+  const byKey = new Map();
+  for (const n of rawEntries || []) {
+    if (!n || typeof n !== "object") continue;
+    byKey.set(suppressionKey(n), n);
+  }
+  const out = {};
+  for (const [k, ts] of Object.entries(suppressedMap)) {
+    if (!Number.isFinite(ts) || nowMs - ts > ttlMs) continue;
+    const entry = byKey.get(k);
+    if (!entry || entry.read === true) continue;
+    out[k] = ts;
+  }
+  return out;
+}
+
+export function applySuppression(entries = [], suppressedMap = null) {
+  if (!suppressedMap || typeof suppressedMap !== "object") {
+    return { visible: [...(entries || [])], suppressedCount: 0 };
+  }
+  const visible = [];
+  let suppressedCount = 0;
+  for (const n of entries || []) {
+    if (Object.prototype.hasOwnProperty.call(suppressedMap, suppressionKey(n))) {
+      suppressedCount += 1;
+    } else {
+      visible.push(n);
+    }
+  }
+  return { visible, suppressedCount };
+}
+
+export function popupHeight({ ready = false, rows = [], remotes = [], suppressed = null, panel = "inbox", project = "all", viewportHeight = 0 } = {}) {
   const chrome = POPUP_SIZE.pad * 2 + POPUP_SIZE.head + POPUP_SIZE.foot + POPUP_SIZE.gap * 2;
-  const maxPopup = Number.isFinite(viewportHeight) && viewportHeight > 0
-    ? Math.max(240, Math.floor(viewportHeight - 64))
-    : Infinity;
+  const maxPopup = Math.min(480, Math.max(220, ((Number.isFinite(viewportHeight) && viewportHeight > 0 ? Math.floor(viewportHeight) : 800) - 64)));
   if (panel === "info") return Math.min(chrome + POPUP_SIZE.infoBody, maxPopup);
-  const entries = mergedEntries(ready, rows, remotes, 0);
+  const rawEntries = mergedEntries(ready, rows, remotes, 0);
+  const { visible: entries } = applySuppression(rawEntries, suppressed);
   const tabs = projectTabs(entries);
   const showTabs = tabs.length > 2;
   const activeProject = tabs.some(t => t.key === project) ? project : "all";
@@ -528,6 +570,23 @@ export function overlayHeight(state = {}) {
     popupHeight({ ...state, panel: "inbox" }),
     popupHeight({ panel: "info", viewportHeight: state.viewportHeight }),
   );
+}
+
+export function dialogSize(viewport = null) {
+  let width = DIALOG_SIZE.widthRatio;
+  let height = DIALOG_SIZE.heightRatio;
+  if (viewport && Number.isFinite(viewport.width) && viewport.width > 0) {
+    const maxRatioW = (viewport.width - DIALOG_SIZE.margin) / viewport.width;
+    width = Math.min(DIALOG_SIZE.widthRatio, Math.max(0.5, maxRatioW));
+  }
+  if (viewport && Number.isFinite(viewport.height) && viewport.height > 0) {
+    const maxRatioH = (viewport.height - DIALOG_SIZE.margin) / viewport.height;
+    height = Math.min(DIALOG_SIZE.heightRatio, Math.max(0.5, maxRatioH));
+  }
+  return {
+    width: Math.round(width * 1000) / 1000,
+    height: Math.round(height * 1000) / 1000,
+  };
 }
 
 export function actionKey(n) {

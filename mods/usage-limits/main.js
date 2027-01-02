@@ -7,13 +7,13 @@
 // and today's API spend when that switch is on, to data/usage-limits.json. Other connected
 // machines read that file read-only and show each machine in its own separated section.
 import { View, div, image, svg } from "gpui-kit";
-import { HoverCard, h_flex, v_flex } from "gpui-base";
-import { exec, focused, machines, theme, props, shared, setShared, appHome, readTextFile, writeTextFile, checking } from "herdr";
+import { ScrollHandle, Scrollbar, h_flex, v_flex } from "gpui-base";
+import { exec, focused, machines, theme, props, shared, setShared, appHome, readTextFile, writeTextFile, checking, openOverlay, closeOverlay, nextCommand, window, settings, run } from "herdr";
 import { PROVIDERS } from "./providers/index.js";
-import { compactBarWidth, panelOnEnter } from "./lib/view.js";
+import { machineDualBarGroups } from "./lib/view.js";
 import { effectivePrefs, isMachineShown, isOnBar, isShown, toggleMachine, toggleOnBar, toggleProvider, toggleShowBars, toggleShowResetTime, toggleShowSpend, toggleWindow } from "./lib/prefs.js";
-import { parseSession, sessionOnBar, sessionView } from "./lib/session.js";
-import { coerceSpend, formatCost, isSpendCurrent, parseSpend, spendCard, visibleLocalSpend } from "./lib/spend.js";
+import { parseSession, sessionView } from "./lib/session.js";
+import { coerceSpend, isSpendCurrent, parseSpend, spendBarText, spendCard, visibleLocalSpend } from "./lib/spend.js";
 import { nextState } from "./lib/state.js";
 import { SNAPSHOT_FILE, buildSnapshot, machineBarModels, machineCardModels, parseSnapshot } from "./lib/sync.js";
 
@@ -23,6 +23,8 @@ const KEY_PREFS = "usage-limits.prefs";
 const KEY_REFRESH = "usage-limits.refresh";
 const KEY_REMOTES = "usage-limits.remotes";
 const KEY_SPEND = "usage-limits.spend";
+const KEY_BOTTOM_POPUP = "orca.bottom-popup";
+const KEY_CLI_UPDATES = "cli-updater.summary";
 const REMOTE_HOMES_SHARED = "my-pane.remote-homes";
 const FETCH_EVERY = 5 * 60;       // s, installed local providers
 const MISSING_EVERY = 60 * 60;    // s, not-installed local providers
@@ -32,15 +34,30 @@ const SPEND_FILE = "data/usage-limits.spend.csv";
 const SPEND_TIMEOUT_MS = 45 * 1000; // ms, magpie CSV; a wedged attempt is reaped after this
 const HOME_TIMEOUT_MS = 10 * 1000;
 const REFRESH_COOLDOWN = 30;      // s
-const SESSION_EVERY = 10 * 1000;  // ms, at most this often on hover
 const AGENTS = { "claude-code": "claude", codex: "codex" }; // Herdr's app name → session.sh
 const PANEL_W = 360;
 const PANEL_BAR_W = 96;
+const BAR_MINI_W = 30;
+const BAR_MIN_W = 76;
+const BAR_MAX_W = 520;
 const PCT_W = 40;
 const SESSION_BAR_W = 60;
 const LEFT_W = 48;                // the time-left column in the panel
-const PANEL_OPEN_DELAY = 350;     // ms, so passing over the bar doesn't flash it
-const PANEL_CLOSE_DELAY = 300;    // ms, lets the pointer cross from the bar to the card
+
+function bottomBarWidth(machineRows, barW = BAR_MINI_W) {
+  if (!machineRows || machineRows.length === 0) return BAR_MIN_W;
+  let total = 24; // outer px(6)*2 + pill px(6)*2
+  machineRows.forEach((m, i) => {
+    if (i > 0) total += 13; // divider w(1) + gap(6)*2
+    total += 12 + 4 + Math.ceil((m.label?.length || 0) * 6.5);
+    if (m.groups.length > 0) {
+      total += m.groups.length * (13 + 4 + barW + 5);
+    } else if (m.spend) {
+      total += 5 + Math.ceil(spendBarText(m.spend).length * 6.5);
+    }
+  });
+  return Math.max(BAR_MIN_W, Math.min(BAR_MAX_W, Math.ceil(total)));
+}
 
 const now = () => Math.floor(Date.now() / 1000);
 const states = () => shared(KEY_STATE) ?? {};
@@ -63,6 +80,17 @@ function usageBar(width, fill, tick, color, t) {
     .when(tick != null, (b) => b.child(div().absolute().top(-1).left(Math.round(width * tick)).w(1).h(8).bg(t.foreground).opacity(0.75)));
 }
 
+function miniBar(id, track, width, t) {
+  const fill = track?.fill ?? 0;
+  const tick = track?.tick ?? null;
+  const color = track?.percent == null ? t.dim : levelColor(track.level, t);
+  const fillW = fill > 0 ? Math.max(2, Math.round(width * fill)) : 0;
+  const tickX = tick == null ? null : Math.min(width - 1, Math.max(0, Math.round(width * tick)));
+  return div().id(id).relative().w(width).h(3.5).rounded(2).bg(t.raised).flex_none()
+    .when(fillW > 0, (b) => b.child(div().absolute().left(0).top(0).h(3.5).rounded(2).w(fillW).bg(color)))
+    .when(tickX != null, (b) => b.child(div().absolute().top(-0.5).left(tickX).w(1).h(4.5).bg(t.foreground).opacity(0.75)));
+}
+
 async function writeLocalSnapshot(text) {
   const file = `${appHome().replace(/\/$/, "")}/${SNAPSHOT_FILE}`;
   for (let attempt = 0; attempt < 2; attempt++) {
@@ -83,13 +111,19 @@ async function writeLocalSnapshot(text) {
 
 export default class UsageLimits extends View {
   init(_props, cx) {
+    const p = props() ?? {};
+    this.popup = p.view === "popup" || Boolean(p.overlay);
     this.width = 0;
-    this.panel = "limits"; // or "settings"
-    this.leftAt = null;    // ms, when the pointer left the bar and the panel
-    this.terminal = null;  // the focused terminal the session below belongs to
-    this.session = null;   // { data: Session, title } or null
+    this.lastResizePx = null;
+    this.panel = p.panel || "limits"; // or "settings"
+    this.terminal = this.popup && p.session ? (focused()?.terminal ?? null) : null;
+    this.session = p.session ?? null;   // { data: Session, title } or null
     this.sessionAt = 0;    // ms, last session read
     this.sessionBusy = false;
+    this.viewport = null;
+    this.viewportHeight = p.viewportHeight || 0;
+    this.anchor = null;
+    this.scroll = this.popup && !checking() ? ScrollHandle.new() : null;
     this.lastFetch = {};   // providerId → epoch s of last local attempt
     this.busy = {};        // providerId → local fetch in flight
     this.spend = coerceSpend(shared(KEY_SPEND)); // last reading; null when missing or unusable
@@ -103,10 +137,32 @@ export default class UsageLimits extends View {
     this.remoteReading = {};   // machine → ms startedAt
     this.remoteLastRead = {};  // machine → epoch s
     this.seenRefresh = shared(KEY_REFRESH) ?? 0;
-    if (!checking()) {
-      this.publishLocal(cx);
-      this.tick(cx, true);
-      cx.timer.every(60 * 1000, (cx) => this.tick(cx, false));
+    if (checking()) return;
+    if (this.popup) {
+      if (!this.session) {
+        this.terminal = focused()?.terminal ?? null;
+        this.readSession(cx);
+      }
+      return;
+    }
+    this.publishLocal(cx);
+    this.tick(cx, true);
+    cx.timer.every(60 * 1000, (cx) => this.tick(cx, false));
+    cx.spawn(async () => {
+      for (;;) {
+        if ((await nextCommand()) === "open") this.open();
+      }
+    });
+  }
+
+  close() {
+    try { this.scroll?.release?.(); } catch {}
+    this.scroll = null;
+    if (!this.popup) return;
+    const myOverlay = props()?.overlay;
+    const cur = shared(KEY_BOTTOM_POPUP);
+    if (cur?.overlayId && myOverlay && cur.overlayId === myOverlay) {
+      setShared(KEY_BOTTOM_POPUP, { ...cur, active: null, overlayId: null });
     }
   }
 
@@ -350,16 +406,6 @@ export default class UsageLimits extends View {
     return effectivePrefs(shared(KEY_PREFS), props());
   }
 
-  hover(on, cx) {
-    if (!on) {
-      this.leftAt = Date.now();
-      return;
-    }
-    this.panel = panelOnEnter(this.panel, this.leftAt, Date.now(), PANEL_CLOSE_DELAY);
-    this.leftAt = null;
-    if (Date.now() - this.sessionAt >= SESSION_EVERY) this.readSession(cx);
-    cx.notify();
-  }
 
   show(panel, cx) {
     this.panel = panel;
@@ -368,96 +414,150 @@ export default class UsageLimits extends View {
 
   // ---------- status bar ----------
 
-  machineTag(m, t) {
-    return h_flex()
-      .flex_none()
-      .gap(4)
-      .px(5)
-      .py(1)
-      .rounded(4)
-      .bg(t.raised)
-      .items_center()
-      .text_size(10.5)
-      .text_color(t.muted)
-      .child(svg(`mods/workspace-chrome/${m.remote ? "server" : "monitor"}.svg`).size(10).flex_none().text_color(t.dim))
-      .child(m.label);
+  popupHeight(panel, viewportHeight, model = null) {
+    const maxH = Math.min(480, Math.max(220, (viewportHeight || 800) - 64));
+    if (panel === "settings" || model?.empty) {
+      const st = states();
+      const windowCount = PROVIDERS.reduce((sum, p) => {
+        const s = st[p.id] ?? {};
+        const ws = (s.report?.status === "ok" ? s.report : s.lastGood)?.windows ?? [];
+        return sum + ws.length;
+      }, 0);
+      const remotesCount = this.connectedRemotes().length;
+      const est = 250 + PROVIDERS.length * 26 + windowCount * 24 + (remotesCount > 0 ? 34 + remotesCount * 24 : 0);
+      return Math.min(maxH, Math.max(220, est));
+    }
+    const machinesList = model?.machines ?? [];
+    const showHeaders = machinesList.length > 1 || (machinesList[0]?.remote ?? false);
+    let est = 76;
+    machinesList.forEach((m, i) => {
+      if (i > 0) est += 24;
+      if (showHeaders) est += 24;
+      for (const g of m.groups ?? []) {
+        est += 28 + (g.age != null ? 18 : 0);
+        for (const r of g.rows ?? []) est += r.detail ? 38 : 24;
+        est += 12;
+      }
+      if (m.spend) {
+        const card = spendCard(m.spend);
+        if (card) est += 50 + card.rows.length * 20;
+      }
+    });
+    if (sessionView(this.session?.data, this.session?.title)) est += 54;
+    return Math.min(maxH, Math.max(180, est));
+  }
+
+  togglePopup() {
+    const cur = shared(KEY_BOTTOM_POPUP);
+    if (cur?.active === "usage" && cur?.overlayId) {
+      closeOverlay(cur.overlayId);
+      setShared(KEY_BOTTOM_POPUP, { ...cur, active: null, overlayId: null });
+      return;
+    }
+    this.open();
+  }
+
+  open() {
+    const cur = shared(KEY_BOTTOM_POPUP);
+    if (cur?.overlayId) closeOverlay(cur.overlayId);
+    const v = this.viewport ?? globalThis.window?.viewport_size?.();
+    const viewportWidth = v?.width || 1200;
+    const viewportHeight = v?.height || 0;
+    const st = states();
+    const active = this.activeRemotes();
+    const prefs = this.prefs();
+    const model = machineCardModels(st, active, now(), undefined, this.spend, prefs);
+    const panelKind = model.empty ? "settings" : this.panel;
+    const height = this.popupHeight(panelKind, viewportHeight, model);
+    const zoom = settings()?.zoom ?? 1;
+    const left = props()?.align === "left";
+    const b = this.anchor ?? (v && {
+      x: left ? 8 : Math.max(8, viewportWidth - PANEL_W * zoom - 8),
+      y: Math.max(8, (viewportHeight || 800) - 28),
+      width: this.width || this.lastResizePx || 220,
+      height: 28,
+    });
+    const maxX = Math.max(8, viewportWidth - PANEL_W * zoom - 8);
+    const maxY = Math.max(8, (viewportHeight || 800) - height * zoom - 8);
+    const at = b
+      ? {
+          x: left
+            ? 8
+            : Math.max(8, Math.min(b.x + b.width - PANEL_W * zoom, maxX)),
+          y: Math.max(8, Math.min(b.y - height * zoom - 6, maxY)),
+        }
+      : "pointer";
+    const id = openOverlay({
+      mod: MOD,
+      kind: "popup",
+      at,
+      width: PANEL_W,
+      height,
+      props: { view: "popup", height, panel: panelKind, session: this.session, viewportHeight },
+    });
+    setShared(KEY_BOTTOM_POPUP, { active: "usage", last: "usage", overlayId: id ?? null });
   }
 
   renderBar(cx) {
+    this.viewport = globalThis.window?.viewport_size?.();
     const t = theme();
     const st = states();
     const active = this.activeRemotes();
     const prefs = this.prefs();
-    const bar = machineBarModels(st, active, prefs, now(), undefined, this.spend);
-    const numbers = sessionOnBar(this.session?.data, prefs);
-    const numbersWidth = numbers.reduce((w, n) => w + 7 * n.text.length + 14, numbers.length ? 14 : 0);
-    const left = props()?.align === "left";
-    const root = h_flex().id("root").size_full().px(12).gap(10).items_center().overflow_hidden()
-      .when(left, (e) => e.justify_start()).when(!left, (e) => e.justify_end())
-      .bg(t.chrome).border_t(1).border_color(t.border).text_size(11.8).text_color(t.muted)
+    const ts = now();
+    const bar = machineBarModels(st, active, prefs, ts, undefined, this.spend);
+    const machineRows = machineDualBarGroups(bar, ts);
+    const targetPx = bottomBarWidth(machineRows, BAR_MINI_W);
+    if (!checking() && targetPx !== this.lastResizePx) {
+      this.lastResizePx = targetPx;
+      run("layout.resize", { id: "usage-limits", px: targetPx });
+    }
+
+    const trackAnchor = (e) => { this.anchor = e.bounds ?? this.anchor; };
+    const root = h_flex().id("root").size_full().px(6).items_center().overflow_hidden().bg(t.chrome).border_t(1).border_color(t.border)
       .on_size_change((size, cx) => { this.width = size.width; cx.notify(); });
-    // The full panel opens only on the Used word. The percentages,
-    // session numbers and spend already say enough and do not open it.
-    // Hide the word when every shown machine is spend-only; the empty gauge keeps it.
-    const showLimitLabel = bar.empty || bar.machines.some((m) => m.groups.length > 0);
-    const label = div().id("ul-used").flex_none().px(4).py(2).rounded(4).text_color(t.dim)
-      .hover((s) => s.bg(t.hover))
-      .on_hover((on, cx) => this.hover(on, cx))
-      .child("Used");
-    const showBars = prefs.showBars && compactBarWidth(bar, numbersWidth, true) <= this.width - 70;
-    const metrics = h_flex().id("ul-metrics").gap(14).items_center().flex_none();
-    if (numbers.length) {
-      metrics.child(h_flex().id("ul-session").gap(10).items_center().flex_none()
-        .children(numbers.map((n) => div().whitespace_nowrap().text_color(textColor(n.level, n.text, t)).child(n.text))));
-    }
-    if (bar.empty) {
-      metrics.child(div().id("ul-empty").child(svg(`mods/${MOD}/icons/gauge.svg`).size(14)));
-    } else {
-      const showMachineLabels = bar.machines.length > 1 || bar.machines[0].remote;
-      bar.machines.forEach((m, i) => {
-        if (i > 0 || numbers.length) metrics.child(div().w(1).h(14).bg(t.border).flex_none());
-        const section = h_flex().id(`ul-m-${m.id ?? "local"}`).gap(12).items_center().flex_none();
-        if (showMachineLabels) section.child(this.machineTag(m, t));
-        m.groups.forEach((g) => section.child(this.compactGroup(g, showBars, t, m.id ?? "local")));
-        if (m.spend) section.child(this.spendTag(m.spend, t, m.id ?? "local"));
-        metrics.child(section);
-      });
-    }
-    const panel = machineCardModels(st, active, now(), undefined, this.spend, prefs);
-    // With no CLI installed there are no limits to show, so settings are all there is.
-    const body = this.panel === "settings" || panel.empty ? this.settings(!panel.empty, cx, t) : this.limits(panel, t);
-    const cooling = this.cooling();
-    let row = root;
-    if (showLimitLabel) {
-      row = row.child(HoverCard.new("ul-panel").anchor(left ? "bottom_left" : "bottom_right").open_delay(PANEL_OPEN_DELAY).close_delay(PANEL_CLOSE_DELAY)
-        .trigger(label)
-        .content(body));
-    }
-    return row.child(metrics)
-      .child(this.iconButton("ul-bar-refresh", "refresh", cooling ? "Refreshing…" : "Refresh now", !cooling, (cx) => this.refresh(cx), t));
-  }
 
-  spendTag(spend, t, machineKey) {
-    const plus = spend.unpricedCalls > 0 ? ` · ${spend.unpricedCalls} unpriced` : "";
-    return h_flex().id(`ul-spend-${machineKey}`).gap(4).flex_none().items_center()
-      .tooltip(`Today's API spend${plus}`)
-      .child(div().text_color(t.dim).child("API"))
-      .child(div().whitespace_nowrap().text_color(t.foreground).child(formatCost(spend.costUsd, spend.unpricedCalls > 0)));
-  }
+    if (machineRows.length === 0) {
+      return root.child(
+        h_flex().id("ul-used").h(20).px(6).gap(5).items_center().rounded(5)
+          .cursor_pointer().hover((s) => s.bg(t.hover))
+          .tooltip("Usage limits")
+          .on_mouse_move(trackAnchor)
+          .on_mouse_down("left", trackAnchor)
+          .on_click(() => this.togglePopup())
+          .child(svg(`mods/${MOD}/icons/gauge.svg`).size(12).flex_none().text_color(t.dim))
+          .child(div().id("ul-empty").flex_none().text_size(11).text_color(t.dim).whitespace_nowrap().child("Usage")),
+      );
+    }
 
-  // Icon, one bar for the first window, then every window as text joined by ·.
-  compactGroup(g, showBars, t, machineKey) {
-    const first = g.segments[0];
-    const parts = [];
-    g.segments.forEach((s, i) => {
-      if (i > 0) parts.push(div().text_color(t.dim).child("·"));
-      parts.push(div().whitespace_nowrap().text_color(s.level === "ok" ? (s.text === "—" ? t.dim : t.foreground) : levelColor(s.level, t)).child(s.compact));
+    const strip = h_flex().id("ul-used").h(20).px(6).gap(6).items_center().rounded(5)
+      .cursor_pointer().hover((s) => s.bg(t.hover))
+      .on_mouse_move(trackAnchor)
+      .on_mouse_down("left", trackAnchor)
+      .on_click(() => this.togglePopup());
+    machineRows.forEach((m, i) => {
+      if (i > 0) strip.child(div().id(`ul-sep-${m.key}`).w(1).h(12).bg(t.border).flex_none());
+      const section = h_flex().id(`ul-machine-${m.key}`).gap(5).items_center().flex_none()
+        .tooltip(m.tooltip)
+        .child(h_flex().gap(4).items_center().flex_none()
+          .child(svg(`mods/workspace-chrome/${m.remote ? "server" : "monitor"}.svg`).size(12).flex_none().text_color(t.dim))
+          .child(div().flex_none().text_size(11).text_color(m.dim ? t.dim : t.muted).whitespace_nowrap().child(m.label)));
+      if (m.groups.length > 0) {
+        for (const g of m.groups) {
+          section.child(h_flex().id(`ul-provider-${m.key}-${g.providerId}`).gap(4).items_center().flex_none()
+            .opacity(g.dim ? 0.55 : 1)
+            .tooltip(g.tooltip)
+            .child(image(g.icon).size(13).flex_none())
+            .child(v_flex().id(`ul-dual-${m.key}-${g.providerId}`).gap(2).justify_center().flex_none()
+              .child(miniBar(`ul-bar-${m.key}-${g.providerId}-5h`, g.fiveHour, BAR_MINI_W, t))
+              .child(miniBar(`ul-bar-${m.key}-${g.providerId}-7d`, g.sevenDay, BAR_MINI_W, t))));
+        }
+      } else if (m.spend) {
+        section.child(div().flex_none().text_size(11).text_color(t.dim).whitespace_nowrap().child(spendBarText(m.spend)));
+      }
+      strip.child(section);
     });
-    return h_flex().id(`ul-${machineKey}-${g.providerId}`).gap(8).items_center().flex_none().opacity(g.dim ? 0.55 : 1)
-      .child(image(g.icon).size(14))
-      .when(g.mark != null, (e) => e.child(div().text_color(t.dim).child(g.mark)))
-      .when(showBars && first != null, (e) => e.child(usageBar(44, first.fill, null, first.level === "ok" ? t.muted : levelColor(first.level, t), t)))
-      .child(h_flex().gap(6).items_center().children(parts));
+    return root.child(strip);
   }
 
   // ---------- panel: limits ----------
@@ -525,14 +625,51 @@ export default class UsageLimits extends View {
       .child(svg(`mods/${MOD}/icons/${icon}.svg`).size(14).text_color(enabled ? t.muted : t.dim));
   }
 
+  cliUpdatesButton(t) {
+    const summary = shared(KEY_CLI_UPDATES);
+    const cliUpdates = Number(summary?.cliUpdates) || 0;
+    const outdatedAgents = Number(summary?.outdatedAgents) || 0;
+    const hasAlert = cliUpdates > 0 || outdatedAgents > 0;
+    const parts = [];
+    if (cliUpdates > 0) parts.push(`${cliUpdates} CLI update${cliUpdates > 1 ? "s" : ""}`);
+    if (outdatedAgents > 0) parts.push(`${outdatedAgents} outdated agent${outdatedAgents > 1 ? "s" : ""}`);
+    const label = parts.length
+      ? `CLI & Agent Updates · ${parts.join(" · ")}`
+      : summary?.busy ? "CLI & Agent Updates · Checking…" : "CLI & Agent Updates";
+    return div().id("ul-cli-updates").relative().size(24).rounded(5).flex().items_center().justify_center()
+      .cursor_pointer().hover((s) => s.bg(t.hover)).tooltip(label)
+      .on_click(() => run("mod.open", { name: "cli-updater" }))
+      .child(svg("mods/cli-updater/icon.svg").size(14).text_color(hasAlert ? t.foreground : t.muted))
+      .when(hasAlert, (el) => el.child(
+        div().id("ul-cli-updates-dot").absolute().top(3).right(3).size(5).rounded(3)
+          .bg(outdatedAgents > 0 ? (t.ansi3 ?? t.accent) : t.accent)
+      ));
+  }
+
   shell(t) {
-    return v_flex().id("ul-panel-body").w(PANEL_W).p(14).gap(14).rounded(10).border(1).border_color(t.border).bg(t.popover).shadow_lg()
-      .text_size(12.5).text_color(t.foreground)
-      .on_hover((on, cx) => this.hover(on, cx));
+    const height = props()?.height ?? this.popupHeight(this.panel, this.viewportHeight);
+    return v_flex().id("ul-panel-body").w_full().h(height).bg(t.popover)
+      .text_size(12.5).text_color(t.foreground).overflow_hidden();
+  }
+
+  wrapPanel(t, items) {
+    const body = this.shell(t);
+    if (!this.popup) return body.children(items);
+    return body.child(
+      div().flex_1().min_h(0).relative()
+        .child(
+          v_flex().id("ul-panel-scroll").absolute().inset_0()
+            .overflow_y_scroll()
+            .when(this.scroll, (el) => el.track_scroll(this.scroll))
+            .p(14).gap(14)
+            .children(items),
+        )
+        .child(Scrollbar.vertical("ul-panel-scroll").absolute().inset_0()),
+    );
   }
 
   limits(model, t) {
-    const body = this.shell(t);
+    const items = [];
     const showHeaders = model.machines.length > 1 || (model.machines[0]?.remote ?? false);
     model.machines.forEach((m, i) => {
       const section = v_flex().gap(12)
@@ -548,15 +685,17 @@ export default class UsageLimits extends View {
         const block = this.spendBlock(m.spend, m.id ?? "local", t);
         if (block) section.child(block);
       }
-      body.child(section);
+      items.push(section);
     });
     const session = sessionView(this.session?.data, this.session?.title);
-    if (session) body.child(v_flex().pt(10).border_t(1).border_color(t.border).child(this.sessionBlock(session, t)));
+    if (session) items.push(v_flex().pt(10).border_t(1).border_color(t.border).child(this.sessionBlock(session, t)));
     const cooling = this.cooling();
-    return body.child(h_flex().gap(2).items_center()
+    items.push(h_flex().gap(2).items_center()
       .child(div().flex_1().min_w(0).truncate().text_size(10.5).text_color(t.dim).child("Local CLIs · remotes read data/usage-limits.json."))
+      .child(this.cliUpdatesButton(t))
       .child(this.iconButton("ul-refresh", "refresh", cooling ? "Refreshing…" : "Refresh now", !cooling, (cx) => this.refresh(cx), t))
       .child(this.iconButton("ul-settings", "gear", "Settings", true, (cx) => this.show("settings", cx), t)));
+    return this.wrapPanel(t, items);
   }
 
   // ---------- panel: settings ----------
@@ -594,44 +733,60 @@ export default class UsageLimits extends View {
     }
     const connected = this.connectedRemotes();
     const allRemotes = remotes();
-    return this.shell(t)
-      .child(h_flex().gap(6).items_center().h(24)
+    const items = [
+      h_flex().gap(6).items_center().h(24)
         .when(canGoBack, (e) => e.child(this.iconButton("ul-back", "back", "Back to limits", true, (cx) => this.show("limits", cx), t)))
-        .child(div().font_semibold().child("Settings")))
-      .child(div().text_size(11).text_color(t.dim).child("This computer's bar & shared usage."))
-      .child(v_flex().gap(1).children(rows))
-      .when(connected.length > 0, (e) => e
-        .child(div().h(1).bg(t.border).flex_none())
-        .child(v_flex().gap(1)
-          .child(div().font_semibold().pb(3).child("Remote machines (read-only)"))
-          .children(connected.map((name) => {
-            const snap = allRemotes[name];
-            const hasData = Boolean(snap && (Object.keys(snap.states ?? {}).length > 0 || isSpendCurrent(snap.spend, now())));
-            return this.check(`m-${name}`, isMachineShown(prefs, name),
-              [svg("mods/workspace-chrome/server.svg").size(12).text_color(t.dim), div().text_color(t.foreground).child(name)],
-              () => save(toggleMachine(this.prefs(), name)), t, 0, hasData ? null : "no shared data");
-          }))))
-      .child(div().h(1).bg(t.border).flex_none())
-      .child(this.check("opt-spend", prefs.showSpend !== false,
+        .child(div().font_semibold().child("Settings")),
+      div().text_size(11).text_color(t.dim).child("This computer's bar & shared usage."),
+      v_flex().gap(1).children(rows),
+    ];
+    if (connected.length > 0) {
+      items.push(div().h(1).bg(t.border).flex_none());
+      items.push(v_flex().gap(1)
+        .child(div().font_semibold().pb(3).child("Remote machines (read-only)"))
+        .children(connected.map((name) => {
+          const snap = allRemotes[name];
+          const hasData = Boolean(snap && (Object.keys(snap.states ?? {}).length > 0 || isSpendCurrent(snap.spend, now())));
+          return this.check(`m-${name}`, isMachineShown(prefs, name),
+            [svg("mods/workspace-chrome/server.svg").size(12).text_color(t.dim), div().text_color(t.foreground).child(name)],
+            () => save(toggleMachine(this.prefs(), name)), t, 0, hasData ? null : "no shared data");
+        })));
+    }
+    items.push(
+      div().h(1).bg(t.border).flex_none(),
+      this.check("opt-spend", prefs.showSpend !== false,
         [div().text_color(t.foreground).child("Today's API spend")],
         (cx) => {
           const next = toggleShowSpend(this.prefs());
           save(next, true);
           if (next.showSpend) this.fetchSpend(cx);
-        }, t, 0, this.spendInstalled === false ? "not installed" : null))
-      .child(this.check("opt-reset-time", prefs.showResetTime, [div().text_color(t.foreground).child("Always show time to reset")],
-        () => save(toggleShowResetTime(this.prefs())), t))
-      .child(this.check("opt-bars", prefs.showBars, [div().text_color(t.foreground).child("Show bars")],
-        () => save(toggleShowBars(this.prefs())), t))
-      .child(div().h(1).bg(t.border).flex_none())
-      .child(v_flex().gap(1)
+        }, t, 0, this.spendInstalled === false ? "not installed" : null),
+      this.check("opt-reset-time", prefs.showResetTime, [div().text_color(t.foreground).child("Always show time to reset")],
+        () => save(toggleShowResetTime(this.prefs())), t),
+      this.check("opt-bars", prefs.showBars, [div().text_color(t.foreground).child("Show bars")],
+        () => save(toggleShowBars(this.prefs())), t),
+      div().h(1).bg(t.border).flex_none(),
+      v_flex().gap(1)
         .child(div().font_semibold().pb(3).child("This session"))
         .children(["Context", "Calls", "Compactions"].map((name) => {
           const row = name.toLowerCase();
           return this.check(`s-${row}`, isOnBar(prefs, row), [div().text_color(t.foreground).child(name)],
             () => save(toggleOnBar(this.prefs(), row)), t);
-        })))
-      .child(div().text_size(10.5).text_color(t.dim).child("Each machine owns its data/usage-limits.json."));
+        })),
+      div().text_size(10.5).text_color(t.dim).child("Each machine owns its data/usage-limits.json."),
+    );
+    return this.wrapPanel(t, items);
+  }
+
+  renderPopup(cx) {
+    const t = theme();
+    const st = states();
+    const active = this.activeRemotes();
+    const prefs = this.prefs();
+    const model = machineCardModels(st, active, now(), undefined, this.spend, prefs);
+    return this.panel === "settings" || model.empty
+      ? this.settings(!model.empty, cx, t)
+      : this.limits(model, t);
   }
 
   render(cx) {
@@ -641,6 +796,7 @@ export default class UsageLimits extends View {
       this.session = null;
       this.readSession(cx);
     }
+    if (this.popup) return this.renderPopup(cx);
     if (!checking()) {
       for (const name of this.connectedRemotes()) {
         if (!this.remoteLastRead[name]) this.readRemote(name, cx);

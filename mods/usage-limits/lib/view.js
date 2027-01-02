@@ -19,17 +19,20 @@ const STALE_AFTER = 15 * 60; // s
 // an amber or red window keeps its time, a calm one gives it up.
 export function segmentView(w, now, showResetTime = false) {
   if (w.resetsAt != null && w.resetsAt <= now) {
-    return { id: w.id, short: w.short, text: "—", brief: "—", compact: "—", level: "ok", fill: 0, tick: null, expired: true };
+    return { id: w.id, short: w.short, percent: null, left: "", text: "—", brief: "—", compact: "—", level: "ok", fill: 0, tick: null, expired: true };
   }
   const lv = level(w.percent);
   const countdown = w.resetsAt != null ? resetIn(w.resetsAt - now) : "";
-  const left = w.resetsAt != null ? ` · ${timeLeft(w.resetsAt - now)}` : "";
+  const timeLeftStr = w.resetsAt != null ? timeLeft(w.resetsAt - now) : "";
+  const left = timeLeftStr ? ` · ${timeLeftStr}` : "";
   const shown = w.percent;
   const elapsed = pace(w, now)?.elapsed ?? null;
   const brief = `${shown}%${lv !== "ok" ? left : ""}`;
   return {
     id: w.id,
     short: w.short,
+    percent: shown,
+    left: timeLeftStr,
     text: showResetTime ? `${shown}%${left}` : brief,
     brief,
     // Bottom bar: 84%(4h), the same compact unit the agy status line uses.
@@ -159,4 +162,213 @@ export function chooseDensity(model, widthPx, showBars = true) {
     if (need <= widthPx) return d;
   }
   return 3;
+}
+
+const FIVE_HOUR_RE = /\b5h\b/i;
+const SEVEN_DAY_RE = /\b(wk|7d|5d|weekly)\b/i;
+
+function classifyWindow(s) {
+  const id = String(s?.id ?? "");
+  const short = String(s?.short ?? "");
+  if (id === "session" || short === "5h" || FIVE_HOUR_RE.test(short)) return "fiveHour";
+  if (id === "weekly_all" || short === "wk" || SEVEN_DAY_RE.test(short)) return "sevenDay";
+  return null;
+}
+
+function emptyTrack() {
+  return { percent: null, fill: 0, tick: null, level: "ok", source: "", text: "—", expired: true };
+}
+
+function formatDualPart(label, track) {
+  if (!track || track.percent == null) return `${label} —`;
+  return `${label} ${track.text}${track.source ? ` (${track.source})` : ""}`;
+}
+
+function formatProviderPart(label, track) {
+  if (!track || track.percent == null) return `${label} —`;
+  return `${label} ${track.text}`;
+}
+
+function makeCandidate(s, source) {
+  const fill = Number.isFinite(s.fill) ? Math.min(1, Math.max(0, s.fill)) : 0;
+  const pct = Number.isFinite(s.percent) ? s.percent : Math.round(fill * 100);
+  const lv = s.level ?? level(pct);
+  const left = s.left || "";
+  const text = left ? `${pct}% · ${left}` : `${pct}%`;
+  return {
+    percent: pct,
+    fill,
+    tick: s.tick ?? null,
+    level: lv,
+    source,
+    text,
+    expired: false,
+  };
+}
+
+function pickHigher(cur, candidate) {
+  if (!cur || candidate.percent > cur.percent || (candidate.percent === cur.percent && candidate.fill > cur.fill)) {
+    return candidate;
+  }
+  return cur;
+}
+
+function formatShortPct(track) {
+  return !track || track.percent == null ? "—" : `${track.percent}%`;
+}
+
+function sortProviderIds(ids) {
+  const order = PROVIDERS.map((p) => p.id);
+  return [...ids].sort((a, b) => {
+    const ia = order.indexOf(a);
+    const ib = order.indexOf(b);
+    if (ia !== -1 && ib !== -1) return ia - ib;
+    if (ia !== -1) return -1;
+    if (ib !== -1) return 1;
+    return 0;
+  });
+}
+
+// Per-machine dual-bar rows for the left sidebar, keeping Local first and connected
+// visible remotes in bar.machines order so machines never mask each other.
+export function machineDualBarGroups(bar, _now) {
+  const out = [];
+  for (const m of bar?.machines ?? []) {
+    const id = m.id ?? null;
+    const key = id ? String(id) : "local";
+    const label = m.label || (m.remote ? (id ?? "Remote") : "Local");
+    const remote = Boolean(m.remote);
+    const byId = new Map();
+    for (const g of m.groups ?? []) {
+      const pid = g.providerId;
+      if (!pid) continue;
+      let entry = byId.get(pid);
+      if (!entry) {
+        entry = {
+          providerId: pid,
+          name: g.name || pid,
+          icon: g.icon,
+          dim: Boolean(g.dim),
+          fiveHour: null,
+          sevenDay: null,
+          fallback: null,
+        };
+        byId.set(pid, entry);
+      } else if (!g.dim) {
+        entry.dim = false;
+      }
+      const source = [label, entry.name].filter(Boolean).join(" · ");
+      for (const s of g.segments ?? []) {
+        if (!s || s.expired === true) continue;
+        const candidate = makeCandidate(s, source);
+        const bucket = classifyWindow(s);
+        if (bucket === "fiveHour") entry.fiveHour = pickHigher(entry.fiveHour, candidate);
+        else if (bucket === "sevenDay") entry.sevenDay = pickHigher(entry.sevenDay, candidate);
+        else entry.fallback = pickHigher(entry.fallback, candidate);
+      }
+    }
+    const groups = sortProviderIds(byId.keys()).map((pid) => {
+      const entry = byId.get(pid);
+      const fh = entry.fiveHour ?? (!entry.sevenDay && entry.fallback ? entry.fallback : emptyTrack());
+      const sd = entry.sevenDay ?? emptyTrack();
+      const tooltip = `${label} · ${entry.name} · 5h ${formatShortPct(fh)} · 7d ${formatShortPct(sd)}`;
+      return {
+        providerId: entry.providerId,
+        name: entry.name,
+        icon: entry.icon,
+        dim: entry.dim,
+        fiveHour: fh,
+        sevenDay: sd,
+        tooltip,
+      };
+    });
+    if (groups.length === 0 && !m.spend) continue;
+    const dim = groups.length > 0 && groups.every((g) => g.dim);
+    const summaryParts = groups.map((g) => `${g.name} ${formatShortPct(g.fiveHour)}/${formatShortPct(g.sevenDay)}`);
+    const tooltip = summaryParts.length > 0
+      ? `${label} · ${summaryParts.join(" · ")}`
+      : `${label} · Today's API spend`;
+    out.push({
+      id,
+      key,
+      label,
+      remote,
+      dim,
+      tooltip,
+      groups,
+      spend: m.spend ?? null,
+    });
+  }
+  return out;
+}
+
+// Collapse all visible machines per provider into separate 5h + 7d dual-bar groups,
+// preserving PROVIDERS order (claude, codex, agy) followed by any custom providers.
+export function dualBarGroups(bar, _now) {
+  const byId = new Map();
+  for (const m of bar?.machines ?? []) {
+    const machineLabel = m.label || (m.remote ? (m.id ?? "Remote") : "Local");
+    for (const g of m.groups ?? []) {
+      const id = g.providerId;
+      if (!id) continue;
+      let entry = byId.get(id);
+      if (!entry) {
+        entry = {
+          providerId: id,
+          name: g.name || id,
+          icon: g.icon,
+          dim: true,
+          fiveHour: null,
+          sevenDay: null,
+        };
+        byId.set(id, entry);
+      }
+      if (!g.dim) entry.dim = false;
+      const source = [machineLabel, entry.name].filter(Boolean).join(" · ");
+      for (const s of g.segments ?? []) {
+        if (!s || s.expired === true) continue;
+        const bucket = classifyWindow(s);
+        if (!bucket) continue;
+        const candidate = makeCandidate(s, source);
+        if (bucket === "fiveHour") entry.fiveHour = pickHigher(entry.fiveHour, candidate);
+        else entry.sevenDay = pickHigher(entry.sevenDay, candidate);
+      }
+    }
+  }
+  const sortedIds = sortProviderIds(byId.keys());
+  return sortedIds.map((id) => {
+    const entry = byId.get(id);
+    const fh = entry.fiveHour ?? emptyTrack();
+    const sd = entry.sevenDay ?? emptyTrack();
+    const empty = fh.percent == null && sd.percent == null;
+    const tooltip = empty
+      ? `${entry.name} · No data`
+      : `${entry.name} · ${formatProviderPart("5h", fh)} · ${formatProviderPart("7d", sd)}`;
+    return {
+      providerId: entry.providerId,
+      name: entry.name,
+      icon: entry.icon,
+      dim: entry.dim,
+      fiveHour: fh,
+      sevenDay: sd,
+      tooltip,
+    };
+  });
+}
+
+// Collapse all visible machines & providers into two tracks: highest 5h usage and highest 7d usage.
+export function dualBarModel(bar, now) {
+  let fiveHour = null;
+  let sevenDay = null;
+  for (const g of dualBarGroups(bar, now)) {
+    if (g.fiveHour && g.fiveHour.percent != null) fiveHour = pickHigher(fiveHour, g.fiveHour);
+    if (g.sevenDay && g.sevenDay.percent != null) sevenDay = pickHigher(sevenDay, g.sevenDay);
+  }
+  const fh = fiveHour ?? emptyTrack();
+  const sd = sevenDay ?? emptyTrack();
+  const empty = fh.percent == null && sd.percent == null;
+  const tooltip = empty
+    ? "Usage · No data"
+    : `Usage · ${formatDualPart("5h", fh)} · ${formatDualPart("7d", sd)}`;
+  return { empty, fiveHour: fh, sevenDay: sd, tooltip };
 }
