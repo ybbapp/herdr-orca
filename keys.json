@@ -1,7 +1,7 @@
 {
   "global": {
     "cmd-e": "pane.zoom",
-    "ctrl-2": "tab.rename",
+    "ctrl-2": "pane.rename",
     "ctrl-3": "layout.toggle:sidebar",
     "ctrl-f": "mod.open:picker",
     "cmd-n": "mod.open:new-worktree",
@@ -9,6 +9,7 @@
     "cmd-shift-n": "mod.open:new-project"
   },
   "layout:orca": {
+    "ctrl-2": "my-tabs.rename",
     "cmd-s": "better-sidebar.toggle-compact",
     "cmd-n": "my-tabs.new-space",
     "ctrl-4": "better-sidebar.toggle-agents",
@@ -19,8 +20,8 @@
     "cmd-alt-n": "better-sidebar.new-space-here",
     "cmd-]": "my-tabs.next-pane",
     "cmd-[": "my-tabs.prev-pane",
-    "cmd-w": "my-tabs.close-tab",
-    "cmd-shift-w": "my-tabs.close-pane",
+    "cmd-w": "my-tabs.close-pane",
+    "cmd-shift-w": "my-tabs.close-tab",
     "ctrl-tab": "my-tabs.next-tab",
     "ctrl-shift-tab": "my-tabs.prev-tab",
     "cmd-shift-]": "my-tabs.next-tab",
@@ -33,6 +34,105 @@
     "cmd-6": "my-tabs.select-tab:6",
     "cmd-7": "my-tabs.select-tab:7",
     "cmd-8": "my-tabs.select-tab:8",
-    "cmd-9": "my-tabs.select-tab:9"
+    "cmd-9": "my-tabs.select-tab:9",
+    "ctrl-`": "multica-inbox.cycle-panel",
+    "ctrl-~": "multica-inbox.cycle-panel",
+    "ctrl-shift-`": "multica-inbox.cycle-panel"
+  },
+  "mod:frame-settings": {
+    "cmd-w": "overlay.close:settings",
+    "cmd-shift-w": "overlay.close:settings"
+  },
+  "mod:better-config": {
+    "cmd-w": "overlay.close",
+    "cmd-shift-w": "overlay.close"
+  },
+  "mod:project-settings": {
+    "cmd-w": "overlay.close",
+    "cmd-shift-w": "overlay.close"
+  },
+  "mod:new-worktree": {
+    "cmd-w": "overlay.close",
+    "cmd-shift-w": "overlay.close"
+  },
+  "mod:new-project": {
+    "cmd-w": "overlay.close",
+    "cmd-shift-w": "overlay.close"
+  },
+  "mod:open-vscode": {
+    "cmd-w": "overlay.close",
+    "cmd-shift-w": "overlay.close"
+  },
+  "mod:hibernate": {
+    "cmd-w": "overlay.close",
+    "cmd-shift-w": "overlay.close"
+  },
+  "mod:issues": {
+    "cmd-w": "overlay.close",
+    "cmd-shift-w": "overlay.close"
+  },
+  "mod:automations": {
+    "cmd-w": "overlay.close",
+    "cmd-shift-w": "overlay.close"
+  },
+  "mod:my-menu": {
+    "cmd-w": "overlay.close",
+    "cmd-shift-w": "overlay.close"
+  },
+  "mod:my-worktree": {
+    "cmd-w": "overlay.close",
+    "cmd-shift-w": "overlay.close"
+  },
+  "mod:better-sidebar": {
+    "cmd-w": "overlay.close",
+    "cmd-shift-w": "overlay.close"
+  },
+  "mod:usage-limits": {
+    "cmd-w": "overlay.close",
+    "cmd-shift-w": "overlay.close"
+  },
+  "mod:multica-inbox": {
+    "cmd-w": "overlay.close",
+    "cmd-shift-w": "overlay.close"
+  },
+  "mod:cli-updater": {
+    "cmd-w": "overlay.close",
+    "cmd-shift-w": "overlay.close"
+  },
+  "mod:picker": {
+    "cmd-w": "overlay.close",
+    "cmd-shift-w": "overlay.close"
+  },
+  "mod:confirm": {
+    "cmd-w": "overlay.close",
+    "cmd-shift-w": "overlay.close"
+  },
+  "mod:prompt": {
+    "cmd-w": "overlay.close",
+    "cmd-shift-w": "overlay.close"
+  },
+  "mod:help": {
+    "cmd-w": "overlay.close",
+    "cmd-shift-w": "overlay.close"
+  },
+  "mod:machine-add": {
+    "cmd-w": "overlay.close",
+    "cmd-shift-w": "overlay.close"
+  },
+  "mod:frame-palette": {
+    "cmd-w": "overlay.close",
+    "cmd-shift-w": "overlay.close"
+  },
+  "mod:frame-feedback": {
+    "cmd-w": "overlay.close",
+    "cmd-shift-w": "overlay.close"
+  },
+  "mod:frame-welcome": {
+    "cmd-w": "overlay.close",
+    "cmd-shift-w": "overlay.close"
+  },
+  "mod:frame-whatsnew": {
+    "cmd-w": "overlay.close",
+    "cmd-shift-w": "overlay.close"
   }
 }

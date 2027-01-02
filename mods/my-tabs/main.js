@@ -1,6 +1,8 @@
 import { View, div, svg, image } from "gpui-kit";
-import { h_flex } from "gpui-base";
-import { agents, spaces, panes, terminals, run, openOverlay, theme, window, shared, setShared, layout, settings, exec, checking, focused, nextCommand, notify } from "herdr";
+import { h_flex, v_flex, InputState, Input } from "gpui-base";
+import { agents, spaces, panes, terminals, run, openOverlay, closeOverlay, props, theme, window, shared, setShared, layout, settings, exec, checking, focused, nextCommand, notify } from "herdr";
+
+const RENAME_KEY = "my-tabs.rename-overlay";
 
 // A listed agent owns its tab. Helpers without panes inherit the nearest listed parent.
 function tabActivity() {
@@ -69,9 +71,26 @@ async function isWorktree(s) {
   return top.code === 0 && common.code === 0 && common.stdout.trim() !== `${top.stdout.trim()}/.git`;
 }
 
+function closeActiveOverlay() {
+  const rename = shared(RENAME_KEY);
+  if (rename?.overlayId) {
+    closeOverlay(rename.overlayId);
+    setShared(RENAME_KEY, null);
+    return true;
+  }
+  const popup = shared("orca.bottom-popup");
+  if (popup?.overlayId) {
+    closeOverlay(popup.overlayId);
+    setShared("orca.bottom-popup", { ...popup, active: null, overlayId: null });
+    return true;
+  }
+  return false;
+}
+
 // Closing the last tab of a worktree space removes the worktree instead (the dialog checks first).
 // ask: keys (cmd-w) confirm first; the last tab already asks through tab.close or the worktree dialog.
 function closeTab(id, cx, ask = false) {
+  if (ask && closeActiveOverlay()) return;
   const tab = id || focused()?.tab, s = spaces().find((x) => x.tabs.some((c) => c.id === tab));
   if (s && s.tabs.length > 1 && ask) {
     const name = s.tabs.find((c) => c.id === tab)?.name;
@@ -91,6 +110,7 @@ function closeTab(id, cx, ask = false) {
 
 // The last pane of a tab closes the tab, so it goes through closeTab's worktree check.
 function closePane(id, cx, ask = false) {
+  if (ask && closeActiveOverlay()) return;
   const pane = id || focused()?.pane, p = panes().find((x) => x.pane === pane);
   if (!p || panes().filter((x) => x.tab === p.tab).length > 1) return run("pane.close", pane ? { pane } : {});
   closeTab(p.tab, cx, ask);
@@ -258,6 +278,22 @@ function navigateTab(command) {
 
 export default class Tabs extends View {
   init(_props, cx) {
+    const p = props();
+    if (p?.rename) {
+      this.rename = p.rename;
+      this.text = this.rename.value ?? "";
+      this.focused = false;
+      this.handle = cx?.focus_handle?.() ?? null;
+      this.input = InputState.new({ value: this.text });
+      if (this.text) this.input.set_selected_range({ start: 0, end: this.text.length });
+      this.input.on("change", (_e, cx) => { this.text = this.input.value(); cx?.notify?.(); });
+      this.input.on("submit", () => this.submitRename());
+      this.input.on("focus", (_e, cx) => { this.focused = true; cx?.notify?.(); });
+      this.input.on("blur", (_e, cx) => { this.focused = false; cx?.notify?.(); });
+      this.input.focus();
+      if (!checking()) cx?.timer?.after?.(600, () => this.input?.focus?.());
+      return;
+    }
     this.pressed = null;
     this.detaching = new Set();
     this.panels = JSON.parse(localStorage.getItem("panels") ?? "{}");
@@ -279,6 +315,7 @@ export default class Tabs extends View {
       for (;;) {
         const c = await nextCommand();
         if (c === "new-space") run("space.new", newSpaceArgs());
+        else if (c === "rename") this.cycleRename();
         else if (c === "next-tab" || c === "prev-tab" || /^select-tab:[1-9]$/.test(c)) navigateTab(c);
         else if (c === "next-pane") stepPane(1);
         else if (c === "prev-pane") stepPane(-1);
@@ -287,6 +324,99 @@ export default class Tabs extends View {
         else if (c === "detach-pane" || c.startsWith("detach-pane:")) detachPane(c.slice("detach-pane:".length), cx, this.detaching);
       }
     });
+  }
+
+  close() {
+    if (!this.rename) return;
+    const myOverlay = props()?.overlay;
+    const cur = shared(RENAME_KEY);
+    if (cur?.overlayId && myOverlay && cur.overlayId === myOverlay) {
+      setShared(RENAME_KEY, null);
+    }
+  }
+
+  cycleRename() {
+    const cur = shared(RENAME_KEY);
+    const f = focused();
+    const pane = panes().find((x) => x.pane === f?.pane);
+    const allSpaces = spaces();
+    const tabId = f?.tab || pane?.tab || allSpaces.find((s) => s.active)?.tabs?.find((t) => t.active)?.id;
+    const tabObj = allSpaces.flatMap((s) => s.tabs ?? []).find((t) => t.id === tabId);
+    const openDialog = (mode, targetId, value) => {
+      const id = openOverlay({
+        mod: "my-tabs",
+        kind: "dialog",
+        width: 380,
+        height: 196,
+        props: { rename: { mode, targetId, value } },
+      });
+      setShared(RENAME_KEY, { overlayId: id, mode, targetId });
+    };
+    if (cur?.overlayId && cur.mode === "pane") {
+      closeOverlay(cur.overlayId);
+      if (tabId) openDialog("tab", tabId, tabObj?.named ? (tabObj.name ?? "") : "");
+      else setShared(RENAME_KEY, null);
+      return;
+    }
+    if (cur?.overlayId && cur.mode === "tab") {
+      closeOverlay(cur.overlayId);
+      setShared(RENAME_KEY, null);
+      return;
+    }
+    if (pane) openDialog("pane", pane.pane, pane.name ?? "");
+    else if (tabId) openDialog("tab", tabId, tabObj?.named ? (tabObj.name ?? "") : "");
+  }
+
+  submitRename() {
+    if (!this.rename) return;
+    const p = props();
+    const myOverlay = p?.overlay;
+    const cur = shared(RENAME_KEY);
+    if (cur?.overlayId && myOverlay && cur.overlayId === myOverlay) {
+      setShared(RENAME_KEY, null);
+    }
+    const text = this.input?.value ? this.input.value() : this.text;
+    this.text = text;
+    if (myOverlay) closeOverlay(myOverlay);
+    if (this.rename.mode === "pane") run("pane.rename", { pane: this.rename.targetId, name: text });
+    else run("tab.rename", { id: this.rename.targetId, name: text });
+  }
+
+  cancelRename() {
+    const myOverlay = props()?.overlay;
+    if (myOverlay) closeOverlay(myOverlay);
+  }
+
+  renderRename() {
+    const t = theme();
+    const isPane = this.rename.mode === "pane";
+    const title = isPane ? "Rename pane" : "Rename tab";
+    const hint = isPane
+      ? "Empty: unnamed · Ctrl+2 again for tab"
+      : "Empty: its number · Ctrl+2 again closes";
+    const button = (id, label, primary, action) => h_flex().id(id).h(30).px(14).items_center().rounded(8)
+      .border_1().border_color(primary ? (t.solid ?? t.accent) : (t.input ?? t.border))
+      .bg(primary ? (t.solid ?? t.accent) : t.raised)
+      .text_color(primary ? (t.solid_foreground ?? t.foreground) : t.foreground)
+      .text_size(12.5).font_medium().cursor_pointer()
+      .hover((s) => s.opacity(0.88)).on_click(action).child(label);
+    return v_flex().id("rename-dialog").w_full().h_full().p(18).gap(12)
+      .bg(t.popover).text_color(t.foreground).text_size(12.5)
+      .when(Boolean(this.handle), (el) => el.track_focus(this.handle))
+      .on_key_down((e, cx) => {
+        if (e.key === "escape") { cx?.stop_propagation?.(); this.cancelRename(); }
+      })
+      .child(h_flex().items_center()
+        .child(div().flex_1().text_size(15).font_semibold().child(title))
+        .child(div().text_size(11).text_color(t.dim).child("Esc")))
+      .child(div().flex().h(34).px(10).items_center().rounded(8)
+        .border_1().border_color(this.focused ? t.accent : (t.input ?? t.border)).bg(t.background)
+        .child(Input.new(this.input).w_full().h_full().text_size(13).text_color(t.foreground)))
+      .child(div().text_size(11.5).text_color(t.muted).child(hint))
+      .child(h_flex().flex_1())
+      .child(h_flex().gap(8).justify_end()
+        .child(button("rename-cancel", "Cancel", false, () => this.cancelRename()))
+        .child(button("rename-save", "Save", true, () => this.submitRename())));
   }
 
   // The side panel is remembered per space: switching shows that space's choice
@@ -317,7 +447,8 @@ export default class Tabs extends View {
     localStorage.setItem("panels", JSON.stringify(this.panels));
   }
 
-  render() {
+  render(cx) {
+    if (this.rename) return this.renderRename(cx);
     const t = theme();
     const { space, merged, shown } = tabStrip();
     const activity = tabActivity();
@@ -325,10 +456,15 @@ export default class Tabs extends View {
     const stop = (_e, cx) => cx.stop_propagation();
     const button = (id, label, action) => div().id(id).size(26).flex_none().flex().items_center().justify_center().rounded(6).text_color(t.dim).hover(s => s.bg(t.hover).text_color(t.foreground))
       .on_mouse_down("left", stop).on_click(action).child(label);
+    const isAgent = (p) => Boolean(p?.program?.agent || p?.status);
     const item = (c, i) => {
-      const program = visiblePanes.find(p => p.tab === c.id && p.program?.agent)?.program ?? visiblePanes.find(p => p.tab === c.id)?.program;
+      const tabPanes = visiblePanes.filter(p => p.tab === c.id);
+      const program = tabPanes.find(isAgent)?.program ?? tabPanes[0]?.program;
       const states = activity.get(c.id) ?? new Set([c.status]);
-      const name = /^tb\d+$/.test(c.name) ? program?.name ?? "Terminal" : c.name;
+      const agentName = tabPanes.find(p => isAgent(p) && typeof p.name === "string" && p.name.trim())?.name.trim() ?? "";
+      const unnamed = c.named === false || /^tb\d+$/.test(c.name) || (c.named !== true && /^\d+$/.test(c.name));
+      const fallback = /^tb\d+$/.test(c.name) ? program?.name ?? "Terminal" : c.name;
+      const name = (unnamed && agentName) || fallback;
       return h_flex().id(`tab-${c.id}`).h(29).px(10).gap(7).rounded(7).items_center().flex_none().text_size(12.8)
         .border(1).border_color(c.active ? t.border : t.chrome).bg(c.active ? t.raised : t.chrome).text_color(c.active ? t.foreground : t.muted)
         .hover(s => s.bg(t.hover))

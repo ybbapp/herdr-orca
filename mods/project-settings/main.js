@@ -23,6 +23,8 @@ function place(s) {
 
 export default class ProjectSettings extends View {
   init(_props, cx) {
+    this.handle = cx?.focus_handle?.() ?? null;
+    if (!checking()) this.handle?.focus?.();
     this.space = spaces().find((s) => s.id === props()?.space);
     this.machine = this.space?.machine ?? null;
     this.iconOnly = props()?.iconOnly === true;
@@ -322,6 +324,7 @@ export default class ProjectSettings extends View {
         .child(this.prompts(t))
         .child(this.removal(t));
     return v_flex().id("project-settings").size_full().bg(t.popover).text_size(13).text_color(t.foreground)
+      .when(Boolean(this.handle), (el) => el.track_focus(this.handle))
       .child(h_flex().h(52).flex_none().px(20).items_center().border_b(1).border_color(t.border)
         .child(div().flex_1().text_size(16).font_semibold().child((this.iconOnly ? "Workspace icon" : "Project settings") + (this.machine ? " · " + this.machine : "")))
         .child(div().text_size(11.5).text_color(t.dim).child("Esc")))

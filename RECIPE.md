@@ -30,7 +30,7 @@ at 12,16 over the sidebar. The root background is `canvas`; terminals have 14×1
     Agents switch off brings it back. A footer (`view: footer`): Settings, "3 agents · 2 need you"
     while agents show in spaces, the Agents panel toggle, Add machine.
   - A space put to sleep shows a moon and **Asleep** on its second line.
-- **Tab bar** (42px): the sidebar toggle (it hides the whole sidebar and stays in the tab bar, so it can always bring it back; a rail from Herdr's brand button becomes a hide), `my-tabs` pills for the space's tabs; a **▶ Dev | ▾** run button
+- **Tab bar** (42px): the sidebar toggle (it hides the whole sidebar and stays in the tab bar, so it can always bring it back; a rail from Herdr's brand button becomes a hide), `my-tabs` pills for the space's tabs (unnamed tabs default to their agent pane's custom name, e.g. set via `ctrl-2`); a **▶ Dev | ▾** run button
   (`t3-actions`, 108px); the right-panel toggle (36px).
 - **Main**: the active tab's panes as cards (radius 10, gap 8, 1px `border`, `accent` when focused,
   framed even when alone) with a 30px `my-pane` header: program icon, agent name, folder, status,
@@ -169,8 +169,8 @@ Project settings, Open in VS Code (cmd-g) and context menus (`my-menu`).
 - **Automations**: scheduled agent prompts, through the `herdr-automations` CLI
   ([ybbapp/herdr-automations](https://github.com/ybbapp/herdr-automations)).
 - Keys (merge `keys.json`): `cmd-n` new worktree, `cmd-shift-n` add project, `cmd-g` VS Code,
-  `cmd-e` zooms or restores the focused pane, `ctrl-2` renames the active tab, `ctrl-3` toggles the left sidebar, `ctrl-f` opens Go to (`picker`). In this layout, `ctrl-4` toggles Agents, `cmd-shift-b` the right
-  panel, `cmd-alt-]` / `cmd-alt-[` next / previous space, `cmd-alt-n` / `ctrl-1` new space in the focused space's folder (or beside it), `cmd-]` / `cmd-[` next / previous pane in the active tab, `cmd-w` / `cmd-shift-w` close a tab / pane. Closing a tab by key asks first ("Close tab
+  `cmd-e` zooms or restores the focused pane, `ctrl-2` renames the focused pane (press `ctrl-2` again while the dialog is open to switch to renaming the active tab; a third press closes it), `ctrl-3` toggles the left sidebar, `ctrl-f` opens Go to (`picker`). In this layout, `ctrl-4` toggles Agents, `cmd-shift-b` the right
+  panel, `cmd-alt-]` / `cmd-alt-[` next / previous space, `cmd-alt-n` / `ctrl-1` new space in the focused space's folder (or beside it), `cmd-]` / `cmd-[` next / previous pane in the active tab, `cmd-w` / `cmd-shift-w` close a pane (or its tab if it is the last pane) / tab. Closing a tab by key asks first ("Close tab
   …?", Enter confirms); the tab's ×, its menu's Close and a pane's close button don't.
 
 ## Built from

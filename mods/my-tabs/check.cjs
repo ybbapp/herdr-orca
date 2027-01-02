@@ -38,27 +38,58 @@ function icons(node, out = []) {
 const childIds = (node) => (node?.items ?? []).map((item) => item?.key).filter(Boolean);
 
 const state = {}, calls = [], pending = [], notices = [], execCalls = [], sharedWrites = [];
+const overlays = [], closedOverlays = [];
+let overlaySeq = 0, currentProps = {}, lastInput = null;
 let sidebar, agentList = [], paneList = [], termList = [], focusState = null, spaceList = [], runHook = null;
 let checkingFlag = false;
 let execImpl = () => ({ code: 1, stdout: "", stderr: "" });
 const themeColors = {
   raised: "#raised", border: "#border", muted: "#muted", dim: "#dim", accent: "#accent",
   selected: "#selected", chrome: "#chrome", hover: "#hover", foreground: "#fg",
+  popover: "#popover", background: "#bg", input: "#input", solid: "#solid", solid_foreground: "#solid-fg",
   working: "#working", blocked: "#blocked", done: "#done",
 };
+const InputState = {
+  new: ({ value = "" } = {}) => {
+    const handlers = {};
+    const field = {
+      text: value,
+      selected: null,
+      focusCount: 0,
+      on(ev, fn) { handlers[ev] = fn; },
+      emit(ev, e = {}, cx = mockCx) { handlers[ev]?.(e, cx); },
+      value: () => field.text,
+      set_selected_range(r) { field.selected = JSON.parse(JSON.stringify(r)); },
+      focus() { field.focusCount += 1; },
+    };
+    lastInput = field;
+    return field;
+  },
+};
+const Input = { new: () => element() };
 const env = {
-  View: class {}, div: element, h_flex: element, svg: element, image: element,
+  View: class {}, div: element, h_flex: element, v_flex: element, svg: element, image: element, InputState, Input,
   theme: () => themeColors, settings: () => ({ zoom: 1 }), window: () => ({ platform: "macos" }),
   layout: () => ({ id: "root", children: [sidebar] }), shared: (k) => state[k],
-  setShared: (k, v) => { sharedWrites.push([k, v]); state[k] = v; },
+  setShared: (k, v) => {
+    const copy = v === undefined ? undefined : JSON.parse(JSON.stringify(v));
+    sharedWrites.push([k, copy]);
+    state[k] = copy;
+  },
   checking: () => checkingFlag,
+  props: () => currentProps,
   run: (name, args) => {
     const copy = JSON.parse(JSON.stringify(args));
     calls.push([name, copy]);
     if (runHook) runHook(name, copy);
   },
   agents: () => agentList, spaces: () => spaceList, panes: () => paneList, terminals: () => termList, focused: () => focusState,
-  openOverlay() {},
+  openOverlay: (spec) => {
+    const id = `ov-${++overlaySeq}`;
+    overlays.push(JSON.parse(JSON.stringify({ id, ...spec })));
+    return id;
+  },
+  closeOverlay: (id) => { closedOverlays.push(id); },
   exec: (cmd, args) => {
     execCalls.push([cmd, args == null ? args : JSON.parse(JSON.stringify(args))]);
     return execImpl(cmd, args);
@@ -111,6 +142,41 @@ agentList[0].status = "idle";
 assert(!unread(tab("ta")));
 assert(unread(tab("tb")));
 agentList = []; termList = []; spaceList = [];
+
+// Unnamed tabs default to their agent pane's custom name (trimmed), while named tabs and non-agent panes stay separate.
+{
+  const tabLabel = (id) => texts(tab(id)).join("");
+  spaceList = [{
+    id: "s-names",
+    active: true,
+    tabs: [
+      { id: "t-agent", name: "1", named: false },
+      { id: "t-zoom", name: "2", named: false, zoomed: true },
+      { id: "t-named", name: "Custom", named: true },
+      { id: "t-shell", name: "1", named: false },
+      { id: "t-multi", name: "1", named: false },
+      { id: "t-empty", name: "1", named: false },
+    ],
+  }];
+  paneList = [
+    { pane: "pa1", tab: "t-agent", program: { agent: true, name: "Claude" }, name: "  Auth fix  " },
+    { pane: "pz1", tab: "t-zoom", program: { agent: true, name: "Claude" }, name: "  Auth fix  " },
+    { pane: "pn1", tab: "t-named", program: { agent: true, name: "Claude" }, name: "Auth fix" },
+    { pane: "ps1", tab: "t-shell", program: { agent: true, name: "Claude" }, name: null },
+    { pane: "ps2", tab: "t-shell", program: { agent: false, shell: true, name: "zsh" }, name: "logs" },
+    { pane: "pm1", tab: "t-multi", program: { agent: true, name: "Claude" }, name: "   " },
+    { pane: "pm2", tab: "t-multi", program: { agent: true, name: "Codex" }, name: "Reviewer" },
+    { pane: "pe1", tab: "t-empty", program: { agent: true, name: "Claude" }, name: null },
+    { pane: "pe2", tab: "t-empty", status: "idle", name: "   " },
+  ];
+  assert.equal(tabLabel("t-agent"), "Auth fix");
+  assert.equal(tabLabel("t-zoom"), "Auth fix Z");
+  assert.equal(tabLabel("t-named"), "Custom");
+  assert.equal(tabLabel("t-shell"), "1");
+  assert.equal(tabLabel("t-multi"), "Reviewer");
+  assert.equal(tabLabel("t-empty"), "1");
+  paneList = []; spaceList = [];
+}
 
 {
   const key = "better-sidebar.global-workspace";
@@ -451,6 +517,168 @@ assert.deepEqual(calls.pop(), ["layout.resize", { id: "sidebar", px: 268 }]);
   assert.equal(execCalls.length, 0);
   env.setShared = setSharedBoom;
   checkingFlag = false;
+
+  // ctrl-2 rename cycling: pane -> tab -> close, plus dialog view behavior
+  delete state["my-tabs.rename-overlay"];
+  overlays.length = 0;
+  closedOverlays.length = 0;
+  calls.length = 0;
+  spaceList = [{ id: "s1", active: true, tabs: [{ id: "t1", name: "1", named: false, active: true }] }];
+  paneList = [{ pane: "p1", tab: "t1", name: "API Server", focused: true }];
+  focusState = { space: "s1", tab: "t1", pane: "p1" };
+
+  // 1) First ctrl-2 opens pane rename dialog with pane.name
+  await dispatch("rename");
+  assert.equal(overlays.length, 1);
+  const ovPane = overlays[0];
+  assert.equal(ovPane.mod, "my-tabs");
+  assert.equal(ovPane.kind, "dialog");
+  assert.equal(ovPane.width, 380);
+  assert.equal(ovPane.height, 196);
+  assert.deepEqual(ovPane.props, { rename: { mode: "pane", targetId: "p1", value: "API Server" } });
+  assert.deepEqual(state["my-tabs.rename-overlay"], { overlayId: ovPane.id, mode: "pane", targetId: "p1" });
+
+  // 2) Second ctrl-2 closes pane dialog and opens tab rename dialog; unnamed tab has value ""
+  await dispatch("rename");
+  assert.deepEqual(closedOverlays, [ovPane.id]);
+  assert.equal(overlays.length, 2);
+  const ovTabUnnamed = overlays[1];
+  assert.deepEqual(ovTabUnnamed.props, { rename: { mode: "tab", targetId: "t1", value: "" } });
+  assert.deepEqual(state["my-tabs.rename-overlay"], { overlayId: ovTabUnnamed.id, mode: "tab", targetId: "t1" });
+
+  // 3) Third ctrl-2 closes tab dialog and clears shared state
+  await dispatch("rename");
+  assert.deepEqual(closedOverlays, [ovPane.id, ovTabUnnamed.id]);
+  assert.equal(state["my-tabs.rename-overlay"], null);
+
+  // Named tab carries tab.name on second press
+  spaceList = [{ id: "s1", active: true, tabs: [{ id: "t1", name: "Backend", named: true, active: true }] }];
+  await dispatch("rename");
+  const ovPane2 = overlays.at(-1);
+  await dispatch("rename");
+  const ovTabNamed = overlays.at(-1);
+  assert.equal(closedOverlays.at(-1), ovPane2.id);
+  assert.deepEqual(ovTabNamed.props, { rename: { mode: "tab", targetId: "t1", value: "Backend" } });
+  await dispatch("rename");
+  assert.equal(state["my-tabs.rename-overlay"], null);
+
+  // 4) No focused pane opens tab dialog directly
+  paneList = [];
+  focusState = { space: "s1", tab: "t1" };
+  await dispatch("rename");
+  const ovDirectTab = overlays.at(-1);
+  assert.deepEqual(ovDirectTab.props, { rename: { mode: "tab", targetId: "t1", value: "Backend" } });
+  assert.deepEqual(state["my-tabs.rename-overlay"], { overlayId: ovDirectTab.id, mode: "tab", targetId: "t1" });
+  await dispatch("rename");
+  assert.equal(state["my-tabs.rename-overlay"], null);
+
+  // 5) Dialog view instance: no nextCommand(), no hostname exec, submit runs rename, stale close() safe
+  execCalls.length = 0;
+  calls.length = 0;
+  closedOverlays.length = 0;
+  const pendingBefore = pending.length;
+  const timers = [];
+  const dialogCx = {
+    spawn() { throw new Error("dialog view must not spawn background tasks"); },
+    notify() {},
+    focus_handle() { return { id: "fh" }; },
+    timer: { after(ms, fn) { timers.push([ms, fn]); } },
+  };
+  currentProps = { overlay: "ov-pane-live", rename: { mode: "pane", targetId: "p1", value: "API Server" } };
+  state["my-tabs.rename-overlay"] = { overlayId: "ov-pane-live", mode: "pane", targetId: "p1" };
+  const paneDialog = new context.Mod();
+  paneDialog.init({}, dialogCx);
+  assert.equal(pending.length, pendingBefore, "dialog view must not call nextCommand()");
+  assert.equal(execCalls.length, 0, "dialog view must not exec hostname");
+  assert.deepEqual(lastInput.selected, { start: 0, end: "API Server".length });
+  assert.equal(lastInput.focusCount, 1);
+  assert.equal(timers.length, 1);
+  assert.equal(timers[0][0], 600);
+  const paneTree = paneDialog.render(dialogCx);
+  const paneTexts = texts(paneTree);
+  assert.ok(paneTexts.includes("Rename pane"));
+  assert.ok(paneTexts.includes("Empty: unnamed · Ctrl+2 again for tab"));
+
+  // Submit pane dialog
+  lastInput.text = "Worker";
+  lastInput.emit("change", {}, dialogCx);
+  lastInput.emit("submit", {}, dialogCx);
+  assert.equal(state["my-tabs.rename-overlay"], null);
+  assert.deepEqual(closedOverlays, ["ov-pane-live"]);
+  assert.deepEqual(calls, [["pane.rename", { pane: "p1", name: "Worker" }]]);
+
+  // Tab dialog submit
+  calls.length = 0;
+  closedOverlays.length = 0;
+  currentProps = { overlay: "ov-tab-live", rename: { mode: "tab", targetId: "t1", value: "" } };
+  state["my-tabs.rename-overlay"] = { overlayId: "ov-tab-live", mode: "tab", targetId: "t1" };
+  const tabDialog = new context.Mod();
+  tabDialog.init({}, dialogCx);
+  assert.equal(lastInput.selected, null);
+  const tabTree = tabDialog.render(dialogCx);
+  const tabTexts = texts(tabTree);
+  assert.ok(tabTexts.includes("Rename tab"));
+  assert.ok(tabTexts.includes("Empty: its number · Ctrl+2 again closes"));
+  lastInput.text = "Docs";
+  lastInput.emit("change", {}, dialogCx);
+  lastInput.emit("submit", {}, dialogCx);
+  assert.equal(state["my-tabs.rename-overlay"], null);
+  assert.deepEqual(closedOverlays, ["ov-tab-live"]);
+  assert.deepEqual(calls, [["tab.rename", { id: "t1", name: "Docs" }]]);
+
+  // Stale close() must not clobber newer overlay state; matching close() clears it
+  state["my-tabs.rename-overlay"] = { overlayId: "ov-new", mode: "tab", targetId: "t1" };
+  currentProps = { overlay: "ov-old", rename: { mode: "pane", targetId: "p1", value: "" } };
+  paneDialog.close();
+  assert.deepEqual(state["my-tabs.rename-overlay"], { overlayId: "ov-new", mode: "tab", targetId: "t1" });
+  currentProps = { overlay: "ov-new", rename: { mode: "tab", targetId: "t1", value: "" } };
+  tabDialog.close();
+  assert.equal(state["my-tabs.rename-overlay"], null);
+  currentProps = {};
+
+  // 6) close-pane / close-tab triggered by keyboard (ask === true) closes active overlays instead of closing underlying pane/tab
+  spaceList = [{ id: "s1", active: true, tabs: [{ id: "t1", name: "T1", active: true }, { id: "t2", name: "T2" }] }];
+  paneList = [
+    { pane: "p1", tab: "t1", focused: true },
+    { pane: "p2", tab: "t1", focused: false },
+  ];
+  focusState = { space: "s1", tab: "t1", pane: "p1" };
+
+  // 6a) my-tabs.rename-overlay open -> close-pane closes rename overlay without calling pane.close
+  calls.length = 0;
+  closedOverlays.length = 0;
+  state["my-tabs.rename-overlay"] = { overlayId: "ov-ren-1", mode: "pane", targetId: "p1" };
+  await dispatch("close-pane");
+  assert.deepEqual(closedOverlays, ["ov-ren-1"]);
+  assert.equal(state["my-tabs.rename-overlay"], null);
+  assert.deepEqual(calls, []);
+
+  // 6b) my-tabs.rename-overlay open -> close-tab closes rename overlay without calling tab.close
+  calls.length = 0;
+  closedOverlays.length = 0;
+  state["my-tabs.rename-overlay"] = { overlayId: "ov-ren-2", mode: "tab", targetId: "t1" };
+  await dispatch("close-tab");
+  assert.deepEqual(closedOverlays, ["ov-ren-2"]);
+  assert.equal(state["my-tabs.rename-overlay"], null);
+  assert.deepEqual(calls, []);
+
+  // 6c) orca.bottom-popup open -> close-pane closes bottom popup and clears active/overlayId without calling pane.close
+  calls.length = 0;
+  closedOverlays.length = 0;
+  state["orca.bottom-popup"] = { active: "usage", last: "usage", overlayId: "ov-pop-1" };
+  await dispatch("close-pane");
+  assert.deepEqual(closedOverlays, ["ov-pop-1"]);
+  assert.deepEqual(state["orca.bottom-popup"], { active: null, last: "usage", overlayId: null });
+  assert.deepEqual(calls, []);
+
+  // 6d) Explicit close-pane:p1 still calls pane.close even if an overlay state exists
+  calls.length = 0;
+  closedOverlays.length = 0;
+  state["orca.bottom-popup"] = { active: "inbox", last: "inbox", overlayId: "ov-pop-2" };
+  await dispatch("close-pane:p1");
+  assert.deepEqual(closedOverlays, []);
+  assert.deepEqual(calls, [["pane.close", { pane: "p1" }]]);
+  delete state["orca.bottom-popup"];
 
   console.log("my-tabs: ok");
 })();

@@ -6,7 +6,7 @@
 
 import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input, TextareaState, Textarea } from "gpui-base";
-import { exec, hc, home, theme, terminals, spaces, run, notify, pickFolder, watchFolder, knownAgents } from "herdr";
+import { checking, exec, hc, home, theme, terminals, spaces, run, notify, pickFolder, watchFolder, knownAgents } from "herdr";
 
 const PRESETS = [
   ["Hourly", "0 * * * *"],
@@ -52,6 +52,7 @@ export default class Automations extends View {
     this.error = null; this.note = null;
     this.known = null; // run ids already seen by this copy, to toast only new failures
     this.handle = cx.focus_handle();
+    if (!checking()) this.handle?.focus?.();
     cx.spawn(async (cx) => {
       this.bin = await this.locate();
       await this.refresh(cx);
